@@ -9,7 +9,7 @@ from datetime import datetime
 from pathlib import Path
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, FileResponse
+from fastapi.responses import JSONResponse, FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from contextlib import asynccontextmanager
 
@@ -17,6 +17,8 @@ from src.api.models import HealthResponse, ErrorResponse
 from src.orchestration.orchestrator import Orchestrator
 from src.orchestration.parallel_executor import ParallelExecutor
 from src.monitoring.metrics import MetricsCollector
+from src.monitoring.prometheus_metrics import get_metrics, start_metrics, stop_metrics
+from src.monitoring.tracing import setup_tracing, shutdown_tracing
 from src.learning.learning_engine import LearningEngine
 from src.agents.environment_builder.cache import EnvironmentCache
 
@@ -57,6 +59,12 @@ async def lifespan(app: FastAPI):
     # Start parallel executor
     await parallel_executor.start()
 
+    # Start Prometheus metrics
+    await start_metrics()
+
+    # Setup distributed tracing (after app is created)
+    # Will be called after app initialization with setup_tracing(app)
+
     logger.info("api_server_started")
 
     yield
@@ -65,6 +73,8 @@ async def lifespan(app: FastAPI):
     logger.info("api_server_stopping")
 
     await parallel_executor.stop()
+    await stop_metrics()
+    shutdown_tracing()
 
     logger.info("api_server_stopped")
 
@@ -76,6 +86,10 @@ app = FastAPI(
     description="Automated Proof-of-Concept exploit generation system",
     lifespan=lifespan,
 )
+
+
+# Setup distributed tracing
+setup_tracing(app)
 
 
 # CORS middleware
@@ -163,6 +177,27 @@ async def health_check():
         version="1.0.0",
         timestamp=datetime.utcnow(),
         components=components,
+    )
+
+
+# Prometheus metrics endpoint
+@app.get(
+    "/metrics",
+    tags=["monitoring"],
+    summary="Prometheus metrics",
+    include_in_schema=False,
+)
+async def prometheus_metrics():
+    """
+    Prometheus metrics endpoint.
+
+    Returns system metrics in Prometheus format for scraping.
+    """
+    prometheus = get_metrics()
+    metrics_output = prometheus.generate_metrics()
+    return Response(
+        content=metrics_output,
+        media_type=prometheus.get_content_type(),
     )
 
 

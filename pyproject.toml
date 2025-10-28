@@ -57,6 +57,24 @@ structlog = "^24.4.0"
 jinja2 = "^3.1.4"
 weasyprint = "^63.1"
 python-dateutil = "^2.9.0"
+psutil = "^6.1.0"
+
+# Phase 8: Monitoring & Observability
+prometheus-client = "^0.21.0"
+opentelemetry-api = "^1.21.0"
+opentelemetry-sdk = "^1.21.0"
+opentelemetry-instrumentation-fastapi = "^0.42b0"
+opentelemetry-instrumentation-sqlalchemy = "^0.42b0"
+opentelemetry-instrumentation-redis = "^0.42b0"
+opentelemetry-exporter-jaeger = "^1.21.0"
+
+# Phase 8: Notifications
+aiosmtplib = "^3.0.2"
+aiohttp = "^3.10.0"
+
+# Phase 8: Enhanced Reporting
+reportlab = "^4.2.5"
+pygments = "^2.18.0"
 
 [tool.poetry.group.dev.dependencies]
 # Testing
@@ -73,6 +91,11 @@ factory-boy = "^3.3.1"
 ruff = "^0.8.0"
 mypy = "^1.13.0"
 pre-commit = "^4.0.1"
+black = "^24.10.0"
+
+# Security
+bandit = "^1.7.10"
+safety = "^3.2.10"
 
 # Type Stubs
 types-requests = "^2.32.0"
@@ -128,6 +151,11 @@ module = [
     "weasyprint.*",
     "docker.*",
     "playwright.*",
+    "prometheus_client.*",
+    "opentelemetry.*",
+    "aiosmtplib.*",
+    "reportlab.*",
+    "pygments.*",
 ]
 ignore_missing_imports = true
 
