@@ -1,0 +1,166 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>POC Generator Dashboard</title>
+    <link rel="stylesheet" href="static/css/styles.css">
+</head>
+<body>
+    <div class="container">
+        <!-- Header -->
+        <header class="header">
+            <h1>🛡️ POC Generator Dashboard</h1>
+            <div class="header-actions">
+                <button class="btn btn-primary" onclick="showSubmitModal()">+ Submit Workflow</button>
+                <span class="status-indicator" id="apiStatus">●</span>
+            </div>
+        </header>
+
+        <!-- Stats Cards -->
+        <div class="stats-grid">
+            <div class="stat-card">
+                <div class="stat-icon">📊</div>
+                <div class="stat-content">
+                    <h3 class="stat-value" id="activeWorkflows">-</h3>
+                    <p class="stat-label">Active Workflows</p>
+                </div>
+            </div>
+
+            <div class="stat-card">
+                <div class="stat-icon">✅</div>
+                <div class="stat-content">
+                    <h3 class="stat-value" id="successRate">-</h3>
+                    <p class="stat-label">Success Rate</p>
+                </div>
+            </div>
+
+            <div class="stat-card">
+                <div class="stat-icon">💰</div>
+                <div class="stat-content">
+                    <h3 class="stat-value" id="totalCost">-</h3>
+                    <p class="stat-label">Total Cost Today</p>
+                </div>
+            </div>
+
+            <div class="stat-card">
+                <div class="stat-icon">⚡</div>
+                <div class="stat-content">
+                    <h3 class="stat-value" id="cacheHitRate">-</h3>
+                    <p class="stat-label">Cache Hit Rate</p>
+                </div>
+            </div>
+        </div>
+
+        <!-- Tabs -->
+        <div class="tabs">
+            <button class="tab active" onclick="showTab('workflows')">Workflows</button>
+            <button class="tab" onclick="showTab('metrics')">Metrics</button>
+            <button class="tab" onclick="showTab('patterns')">Patterns</button>
+            <button class="tab" onclick="showTab('cache')">Cache</button>
+        </div>
+
+        <!-- Tab Content -->
+        <div id="workflowsTab" class="tab-content active">
+            <h2>Recent Workflows</h2>
+            <div class="table-container">
+                <table class="workflows-table">
+                    <thead>
+                        <tr>
+                            <th>Workflow ID</th>
+                            <th>CVE ID</th>
+                            <th>Status</th>
+                            <th>Priority</th>
+                            <th>Submitted</th>
+                            <th>Duration</th>
+                        </tr>
+                    </thead>
+                    <tbody id="workflowsList">
+                        <tr>
+                            <td colspan="6" class="loading">Loading workflows...</td>
+                        </tr>
+                    </tbody>
+                </table>
+            </div>
+        </div>
+
+        <div id="metricsTab" class="tab-content">
+            <h2>Performance Metrics</h2>
+            <div class="metrics-grid">
+                <div class="metric-card">
+                    <h3>Daily Workflows</h3>
+                    <p class="metric-value" id="dailyWorkflows">-</p>
+                </div>
+                <div class="metric-card">
+                    <h3>Avg Execution Time</h3>
+                    <p class="metric-value" id="avgTime">-</p>
+                </div>
+                <div class="metric-card">
+                    <h3>Token Usage</h3>
+                    <p class="metric-value" id="tokenUsage">-</p>
+                </div>
+                <div class="metric-card">
+                    <h3>Daily Cost</h3>
+                    <p class="metric-value" id="dailyCost">-</p>
+                </div>
+            </div>
+        </div>
+
+        <div id="patternsTab" class="tab-content">
+            <h2>Exploit Patterns</h2>
+            <div class="patterns-list" id="patternsList">
+                <p class="loading">Loading patterns...</p>
+            </div>
+        </div>
+
+        <div id="cacheTab" class="tab-content">
+            <h2>Environment Cache</h2>
+            <div class="cache-info">
+                <div class="cache-stat">
+                    <span>Cache Size:</span>
+                    <strong id="cacheSize">-</strong>
+                </div>
+                <div class="cache-stat">
+                    <span>Available:</span>
+                    <strong id="cacheAvailable">-</strong>
+                </div>
+                <div class="cache-stat">
+                    <span>In Use:</span>
+                    <strong id="cacheInUse">-</strong>
+                </div>
+                <div class="cache-stat">
+                    <span>Hit Rate:</span>
+                    <strong id="cacheHitRateDetail">-</strong>
+                </div>
+            </div>
+            <button class="btn btn-secondary" onclick="clearCache()">Clear Cache</button>
+        </div>
+
+        <!-- Submit Workflow Modal -->
+        <div id="submitModal" class="modal">
+            <div class="modal-content">
+                <span class="close" onclick="closeSubmitModal()">&times;</span>
+                <h2>Submit New Workflow</h2>
+                <form id="submitForm" onsubmit="submitWorkflow(event)">
+                    <div class="form-group">
+                        <label for="cveId">CVE ID</label>
+                        <input type="text" id="cveId" placeholder="CVE-2023-0001" required pattern="CVE-\d{4}-\d{4,}">
+                    </div>
+                    <div class="form-group">
+                        <label for="priority">Priority</label>
+                        <select id="priority">
+                            <option value="normal">Normal</option>
+                            <option value="high">High</option>
+                            <option value="critical">Critical</option>
+                            <option value="low">Low</option>
+                        </select>
+                    </div>
+                    <button type="submit" class="btn btn-primary">Submit</button>
+                </form>
+            </div>
+        </div>
+    </div>
+
+    <script src="static/js/app.js"></script>
+</body>
+</html>
