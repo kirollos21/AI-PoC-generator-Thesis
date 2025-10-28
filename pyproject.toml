@@ -76,6 +76,14 @@ aiohttp = "^3.10.0"
 reportlab = "^4.2.5"
 pygments = "^2.18.0"
 
+# Phase 9: Authentication & Analytics
+pyjwt = "^2.8.0"
+passlib = {extras = ["bcrypt"], version = "^1.7.4"}
+python-multipart = "^0.0.9"
+pandas = "^2.2.0"
+numpy = "^1.26.0"
+scikit-learn = "^1.4.0"
+
 [tool.poetry.group.dev.dependencies]
 # Testing
 pytest = "^8.3.3"
