@@ -41,7 +41,7 @@ class NotificationService:
     """
 
     def __init__(self):
-        self.settings = get_settings()
+        self.settings = settings
         self.enabled = getattr(self.settings, "NOTIFICATIONS_ENABLED", True)
 
         # SMTP configuration

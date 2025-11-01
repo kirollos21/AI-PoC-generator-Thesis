@@ -70,7 +70,7 @@ print(f'  ✅ Python {version.major}.{version.minor}.{version.micro}')
 
 print('\nTesting core imports...')
 try:
-    from src.config.settings import get_settings
+    from src.config.settings import settings
     print('  ✅ Configuration')
 
     from src.data_ingestion.knowledge_module.models import Vulnerability

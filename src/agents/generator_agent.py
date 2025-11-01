@@ -16,7 +16,7 @@ from src.communication.protocol import (
     Message,
     ResponseMessage,
 )
-from src.config.settings import get_settings
+from src.config.settings import settings
 from src.utils.exceptions import GenerationException
 
 logger = structlog.get_logger()
@@ -190,7 +190,7 @@ class GeneratorAgent(BaseAgent):
             agent_type="generator",
         )
 
-        self.settings = get_settings()
+        self.settings = settings
         self.llm_client = None  # Initialized on start
 
         self.logger = logger.bind(

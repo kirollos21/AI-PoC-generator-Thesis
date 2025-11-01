@@ -18,7 +18,7 @@ from src.communication.protocol import (
     Message,
     ResponseMessage,
 )
-from src.config.settings import get_settings
+from src.config.settings import settings
 from src.utils.exceptions import AnalysisException
 
 logger = structlog.get_logger()
@@ -74,7 +74,7 @@ class AnalyzerAgent(BaseAgent):
             agent_type="analyzer",
         )
 
-        self.settings = get_settings()
+        self.settings = settings
         self.llm_client = None  # Will be initialized on start
 
         self.logger = logger.bind(

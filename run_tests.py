@@ -186,7 +186,7 @@ class AutomatedTester:
         print(f"\n{category}...")
 
         imports_to_test = [
-            ("Configuration", "from src.config.settings import get_settings"),
+            ("Configuration", "from src.config.settings import settings"),
             ("Database Models", "from src.data_ingestion.knowledge_module.models import Vulnerability"),
             ("Repository", "from src.data_ingestion.knowledge_module.repository import VulnerabilityRepository"),
             ("Message Broker", "from src.communication.message_broker import MessageBroker"),
@@ -233,9 +233,8 @@ class AutomatedTester:
         # Test 1: Load settings
         start = time.time()
         try:
-            from src.config.settings import get_settings
+            from src.config.settings import settings
 
-            settings = get_settings()
             duration = time.time() - start
 
             # Verify key settings
@@ -339,9 +338,8 @@ class AutomatedTester:
         start = time.time()
         try:
             from sqlalchemy import create_engine, text
-            from src.config.settings import get_settings
+            from src.config.settings import settings
 
-            settings = get_settings()
             engine = create_engine(settings.database.url)
 
             with engine.connect() as conn:
@@ -396,9 +394,8 @@ class AutomatedTester:
         start = time.time()
         try:
             from redis.asyncio import Redis
-            from src.config.settings import get_settings
+            from src.config.settings import settings
 
-            settings = get_settings()
             redis = Redis.from_url(settings.redis.url)
 
             # Test ping

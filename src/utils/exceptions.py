@@ -69,6 +69,10 @@ class AgentInitializationException(AgentException):
     """Exception for agent initialization errors."""
 
 
+class AgentRegistryException(AgentException):
+    """Exception for agent registry errors."""
+
+
 class MessageRoutingException(AgentException):
     """Exception for message routing errors."""
 
@@ -124,6 +128,10 @@ class ExploitException(POCGeneratorException):
     """Base exception for exploit generation errors."""
 
 
+class GenerationException(ExploitException):
+    """Exception for general generation errors."""
+
+
 class VulnerabilityIdentificationException(ExploitException):
     """Exception for vulnerability identification errors."""
 
@@ -171,6 +179,10 @@ class CommunicationException(POCGeneratorException):
     """Base exception for communication errors."""
 
 
+class MessageBrokerException(CommunicationException):
+    """Exception for message broker errors."""
+
+
 class MessageQueueException(CommunicationException):
     """Exception for message queue errors."""
 
@@ -190,3 +202,34 @@ class ReportGenerationException(ReportingException):
 
 class TemplateRenderingException(ReportingException):
     """Exception for template rendering errors."""
+
+
+# Orchestration Exceptions
+class OrchestrationException(POCGeneratorException):
+    """Base exception for orchestration errors."""
+
+
+class WorkflowException(OrchestrationException):
+    """Exception for workflow errors."""
+
+
+# Environment Builder Exceptions
+class EnvironmentException(POCGeneratorException):
+    """Base exception for environment errors."""
+
+
+class EnvironmentCreationException(EnvironmentException):
+    """Exception for environment creation errors."""
+
+
+class EnvironmentCacheException(EnvironmentException):
+    """Exception for environment cache errors."""
+
+
+# Template Exceptions
+class TemplateException(POCGeneratorException):
+    """Base exception for template errors."""
+
+
+class TemplateLoadException(TemplateException):
+    """Exception for template loading errors."""

@@ -20,7 +20,7 @@ from src.communication.protocol import (
     Message,
     ResponseMessage,
 )
-from src.config.settings import get_settings
+from src.config.settings import settings
 from src.data_ingestion.knowledge_module.repository import ExploitAttemptRepository
 from src.data_ingestion.knowledge_module.database import Database
 from src.utils.exceptions import ValidationException
@@ -53,7 +53,7 @@ class ValidatorAgent(BaseAgent):
             agent_type="validator",
         )
 
-        self.settings = get_settings()
+        self.settings = settings
         self.docker_client = None  # Initialized on start
         self.database = database or Database()
         self.exploit_repo: Optional[ExploitAttemptRepository] = None

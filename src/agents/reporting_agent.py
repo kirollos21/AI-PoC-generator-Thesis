@@ -19,7 +19,7 @@ from src.communication.protocol import (
     Message,
     ResponseMessage,
 )
-from src.config.settings import get_settings
+from src.config.settings import settings
 from src.data_ingestion.knowledge_module.repository import ReportRepository
 from src.data_ingestion.knowledge_module.database import Database
 from src.utils.exceptions import ReportingException
@@ -56,7 +56,7 @@ class ReportingAgent(BaseAgent):
             agent_type="reporter",
         )
 
-        self.settings = get_settings()
+        self.settings = settings
         self.database = database or Database()
         self.report_repo: Optional[ReportRepository] = None
 
