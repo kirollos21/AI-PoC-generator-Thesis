@@ -36,12 +36,12 @@ playwright = "^1.48.0"
 docker = "^7.1.0"
 
 # Static Analysis
-semgrep = "^1.95.0"
+# semgrep = "^1.95.0"  # Commented out due to OpenTelemetry version conflicts
 tree-sitter = "^0.23.0"
 
 # CLI and API
 click = "^8.1.7"
-rich = "^13.9.4"
+rich = "~13.5.2"  # Pinned to 13.5.x for semgrep compatibility
 fastapi = {version = "^0.115.5", optional = true}
 uvicorn = {version = "^0.32.1", optional = true}
 
@@ -168,7 +168,6 @@ strict_equality = true
 
 [[tool.mypy.overrides]]
 module = [
-    "semgrep.*",
     "tree_sitter.*",
     "weasyprint.*",
     "docker.*",
