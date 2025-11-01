@@ -201,7 +201,7 @@ class AutomatedTester:
             ("Reporting Agent", "from src.agents.reporting_agent import ReportingAgent"),
             ("Environment Builder", "from src.agents.environment_builder.builder import EnvironmentBuilder"),
             ("Environment Cache", "from src.agents.environment_builder.cache import EnvironmentCache"),
-            ("SQLi Template", "from src.agents.environment_builder.templates.sqli_template import SQLiTemplate"),
+            ("SQLi Template", "from src.agents.environment_builder.templates.sqli_template import get_template"),
             ("Prometheus Metrics", "from src.monitoring.prometheus_metrics import PrometheusMetrics"),
         ]
 
@@ -447,24 +447,23 @@ class AutomatedTester:
         print(f"\n{category}...")
 
         templates = [
-            ("SQLi Template", "from src.agents.environment_builder.templates.sqli_template import SQLiTemplate", "SQLiTemplate"),
-            ("XSS Template", "from src.agents.environment_builder.templates.xss_template import XSSTemplate", "XSSTemplate"),
-            ("RCE Template", "from src.agents.environment_builder.templates.rce_template import RCETemplate", "RCETemplate"),
+            ("SQLi Template", "from src.agents.environment_builder.templates.sqli_template import get_template as get_sqli_template", "get_sqli_template"),
+            ("XSS Template", "from src.agents.environment_builder.templates.xss_template import get_template as get_xss_template", "get_xss_template"),
+            ("RCE Template", "from src.agents.environment_builder.templates.rce_template import get_template as get_rce_template", "get_rce_template"),
         ]
 
-        for test_name, import_stmt, class_name in templates:
+        for test_name, import_stmt, func_name in templates:
             start = time.time()
             try:
-                # Import the template
+                # Import the template function
                 exec(import_stmt)
-                template_class = eval(class_name)
-                template = template_class()
+                template_func = eval(func_name)
+                template = template_func()
 
                 duration = time.time() - start
 
                 msg = f"Template Name: {template.name}\n"
-                msg += f"Containers: {len(template.containers)}\n"
-                msg += f"Ports: {template.ports}"
+                msg += f"Containers: {len(template.containers)}"
 
                 self.report.add_result(
                     category, f"Load {test_name}", "PASS", msg, duration
@@ -495,9 +494,8 @@ class AutomatedTester:
             metrics = PrometheusMetrics()
 
             # Record some test metrics
-            metrics.record_request("GET", "/test", 200)
-            metrics.record_workflow_transition("analyzing")
-            metrics.record_cache_hit()
+            metrics.record_request("GET", "/test", 200, 0.5)
+            metrics.record_workflow_start()
 
             duration = time.time() - start
 

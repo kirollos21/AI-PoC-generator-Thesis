@@ -533,3 +533,100 @@ class AuditLogRepository:
                 "Failed to query audit logs",
                 details={"error": str(e), "cve_id": cve_id},
             )
+
+
+class ReportRepository:
+    """Repository for report data operations."""
+
+    def __init__(self, session: Session | AsyncSession) -> None:
+        """
+        Initialize repository.
+
+        Args:
+            session: Database session (sync or async)
+        """
+        self.session = session
+        self.is_async = isinstance(session, AsyncSession)
+
+    async def create(self, report_data: dict[str, Any]) -> Report:
+        """
+        Create a new report record.
+
+        Args:
+            report_data: Report data dictionary
+
+        Returns:
+            Created Report instance
+        """
+        try:
+            report = Report(**report_data)
+            self.session.add(report)
+
+            if self.is_async:
+                await self.session.flush()
+            else:
+                self.session.flush()
+
+            logger.info("report_created", report_id=report.id, cve_id=report.cve_id)
+            return report
+
+        except Exception as e:
+            logger.exception("report_creation_failed", error=str(e))
+            raise QueryException(
+                "Failed to create report record",
+                details={"error": str(e), "data": report_data},
+            )
+
+    async def get_by_cve_id(self, cve_id: str) -> list[Report]:
+        """
+        Get all reports for a CVE.
+
+        Args:
+            cve_id: CVE identifier
+
+        Returns:
+            List of Report instances
+        """
+        try:
+            query = select(Report).where(Report.cve_id == cve_id).order_by(desc(Report.created_at))
+
+            if self.is_async:
+                result = await self.session.execute(query)
+            else:
+                result = self.session.execute(query)
+
+            return list(result.scalars().all())
+
+        except Exception as e:
+            logger.exception("reports_query_failed", cve_id=cve_id, error=str(e))
+            raise QueryException(
+                "Failed to query reports",
+                details={"error": str(e), "cve_id": cve_id},
+            )
+
+    async def get_by_id(self, report_id: int) -> Optional[Report]:
+        """
+        Get report by ID.
+
+        Args:
+            report_id: Report ID
+
+        Returns:
+            Report instance or None
+        """
+        try:
+            query = select(Report).where(Report.id == report_id)
+
+            if self.is_async:
+                result = await self.session.execute(query)
+                return result.scalar_one_or_none()
+            else:
+                result = self.session.execute(query)
+                return result.scalar_one_or_none()
+
+        except Exception as e:
+            logger.exception("report_query_failed", report_id=report_id, error=str(e))
+            raise QueryException(
+                "Failed to query report",
+                details={"error": str(e), "report_id": report_id},
+            )

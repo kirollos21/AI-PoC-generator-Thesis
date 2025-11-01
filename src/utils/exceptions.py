@@ -123,6 +123,11 @@ class ResourceLimitException(DockerException):
     """Exception for resource limit errors."""
 
 
+# Analysis Exceptions
+class AnalysisException(POCGeneratorException):
+    """Base exception for analysis errors."""
+
+
 # Exploit Generation Exceptions
 class ExploitException(POCGeneratorException):
     """Base exception for exploit generation errors."""
@@ -216,6 +221,10 @@ class WorkflowException(OrchestrationException):
 # Environment Builder Exceptions
 class EnvironmentException(POCGeneratorException):
     """Base exception for environment errors."""
+
+
+class EnvironmentBuilderException(EnvironmentException):
+    """Exception for environment builder errors."""
 
 
 class EnvironmentCreationException(EnvironmentException):

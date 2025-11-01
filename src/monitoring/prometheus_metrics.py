@@ -19,7 +19,7 @@ from prometheus_client import (
 from prometheus_client.multiprocess import MultiProcessCollector
 import psutil
 import asyncio
-from ..config.settings import get_settings
+from ..config.settings import settings
 from ..utils.logging import get_logger
 
 logger = get_logger(__name__)
