@@ -132,6 +132,10 @@ The system follows a layered, multi-agent architecture:
 
 ## 🚀 Quick Start
 
+> **📚 Detailed Guides Available:**
+> - **[SETUP_GUIDE.md](SETUP_GUIDE.md)** - Complete installation guide for all operating systems
+> - **[TESTING_GUIDE.md](TESTING_GUIDE.md)** - Testing guide including how to test without API keys
+
 ### Prerequisites
 
 **Required:**
@@ -143,6 +147,8 @@ The system follows a layered, multi-agent architecture:
 - OpenAI API key (required) - [Get here](https://platform.openai.com/api-keys)
 - Anthropic API key (optional) - [Get here](https://console.anthropic.com/)
 - NVD API key (optional) - [Request here](https://nvd.nist.gov/developers/request-an-api-key)
+
+> **💡 Note:** ~70% of features can be tested without API keys! See [TESTING_GUIDE.md](TESTING_GUIDE.md) for details.
 
 ### Installation
 
@@ -406,6 +412,18 @@ poetry run alembic history
 ---
 
 ## 📚 Documentation
+
+### Getting Started Guides
+- **[SETUP_GUIDE.md](SETUP_GUIDE.md)** - Complete installation guide (860 lines)
+  - Step-by-step setup for Ubuntu, macOS, Windows/WSL2
+  - Environment configuration
+  - Verification procedures
+  - Troubleshooting
+- **[TESTING_GUIDE.md](TESTING_GUIDE.md)** - Comprehensive testing guide (1,253 lines)
+  - Testing without API keys (~70% of features)
+  - Automated testing (unit, integration, e2e)
+  - Manual testing procedures
+  - Performance and security testing
 
 ### Core Documentation
 - **[COMPREHENSIVE_DOCUMENTATION.md](COMPREHENSIVE_DOCUMENTATION.md)** - Complete technical guide (2,600+ lines)
