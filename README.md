@@ -679,7 +679,7 @@ We welcome contributions! Please follow these steps:
 - **Discussions**: [GitHub Discussions](../../discussions)
 
 ### Reporting Security Issues
-Please report security vulnerabilities privately to [your-security-email@example.com]
+Please report security vulnerabilities privately to [kirollos21@aucegypt.edu]
 
 ---
 
@@ -707,7 +707,3 @@ The developers:
 - **Documentation**: Complete
 
 ---
-
-**Built with ❤️ for the security research community**
-
-**🤖 Generated with [Claude Code](https://claude.com/claude-code)**
