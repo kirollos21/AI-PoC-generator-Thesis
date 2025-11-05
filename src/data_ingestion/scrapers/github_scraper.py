@@ -154,11 +154,12 @@ class GitHubScraper(BaseScraper):
         affected_packages = []
         for vuln in vulnerabilities:
             package = vuln.get("package", {})
+            patched_version = vuln.get("firstPatchedVersion")
             affected_packages.append({
                 "name": package.get("name"),
                 "ecosystem": package.get("ecosystem"),
                 "vulnerable_range": vuln.get("vulnerableVersionRange"),
-                "patched_version": vuln.get("firstPatchedVersion", {}).get("identifier"),
+                "patched_version": patched_version.get("identifier") if patched_version else None,
             })
 
         # Extract references

@@ -114,18 +114,17 @@ main() {
         esac
     done
 
-    # Check if running as root
-    if [ "$EUID" -eq 0 ]; then
-        print_msg "$YELLOW" "⚠️  Running as root - using root's Poetry environment"
-    fi
-
-    # Run test directly with poetry
-    sudo poetry run python -c "
+    # Run test directly with poetry (without sudo to access user's .env file)
+    poetry run python -c "
 import asyncio
 import json
 import sys
 from datetime import datetime
 from typing import Any, Dict, Optional
+
+# Load environment variables
+from dotenv import load_dotenv
+load_dotenv()
 
 # Test parameters
 TEST_TYPE = '$TEST_TYPE'
