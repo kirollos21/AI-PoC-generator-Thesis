@@ -1,0 +1,73 @@
+[0;36m
+══════════════════════════════════════════════════════════════════════════════[0m
+[1m[0;36m  🔬 AI Agentic PoC Generator - Data Scraper Test[0m
+[0;36m══════════════════════════════════════════════════════════════════════════════
+[0m
+[0;34m  Testing CVE: [1mCVE-2021-44228[0m[0m
+[0;34m  Visual Mode: [1mEnabled[0m
+[0m
+[0;34m
+──────────────────────────────────────────────────────────────────────────────[0m
+[1m[0;34m🔍 Testing NVD Scraper[0m
+[0;34m──────────────────────────────────────────────────────────────────────────────
+[0m
+[0;36m  ► Initializing NVD scraper...[0m
+2025-11-05 20:20:06 [info     ] NVDScraper_initialized
+[0;36m  ► Fetching CVE: CVE-2021-44228[0m
+[1;33m  ► Rate limit: 0.17 req/s[0m
+2025-11-05 20:20:07 [debug    ] request_successful             method=GET status=200 url=https://services.nvd.nist.gov/rest/json/cves/2.0?cveId=CVE-2021-44228
+2025-11-05 20:20:07 [info     ] nvd_cve_fetched                cve_id=CVE-2021-44228 status=200
+2025-11-05 20:20:07 [debug    ] nvd_data_parsed                cve_id=CVE-2021-44228 severity=CRITICAL
+2025-11-05 20:20:07 [info     ] NVDScraper_closed
+[0;32m
+  ✅ Success! (took 1.12s)
+[0m
+[0;36m╔════════════════════════════════════════════════════════════════════════════╗[0m
+[0;36m║                              NVD DATA SUMMARY                               ║[0m
+[0;36m╠════════════════════════════════════════════════════════════════════════════╣[0m
+[0m║  CVE ID: CVE-2021-44228                                                    ║[0m
+[0m║  Type: CWE-20                                                              ║[0m
+[0m║  Severity: CRITICAL                                                        ║[0m
+[0m║  CVSS: 10.0 (3.1)                                                          ║[0m
+[0m║  CWE: CWE-20                                                               ║[0m
+[0m║  Product: 6bk1602-0aa12-0tp0_firmware                                      ║[0m
+[0m║  Vendor: siemens                                                           ║[0m
+[0m║  Published: 2021-12-10                                                     ║[0m
+[0;36m╚════════════════════════════════════════════════════════════════════════════╝[0m
+
+[1m[0;34m  📝 Description:[0m
+[0m     Apache Log4j2 2.0-beta9 through 2.15.0 (excluding security releases 2.12.2, 2.12.3, and 2.3.1) JNDI features used in configuration, log messages, and parameters do not protect against attacker controlled LDAP and other JNDI related endpoints.[0m
+[0m     An attacker who can control log messages or log message parameters can execute arbitrary code loaded from LDAP servers when message lookup substitution is....[0m
+[0;35m
+──────────────────────────────────────────────────────────────────────────────[0m
+[1m[0;35m🐙 Testing GitHub Scraper[0m
+[0;35m──────────────────────────────────────────────────────────────────────────────
+[0m
+[0;36m  ► Initializing GitHub scraper...[0m
+2025-11-05 20:20:07 [info     ] GitHubScraper_initialized
+[0;36m  ► Searching for advisory: CVE-2021-44228[0m
+2025-11-05 20:20:09 [debug    ] request_successful             method=POST status=200 url=https://api.github.com/graphql
+2025-11-05 20:20:09 [info     ] github_advisory_fetched        cve_id=CVE-2021-44228 ghsa_id=GHSA-jfh8-c2jp-5v3q
+2025-11-05 20:20:09 [info     ] GitHubScraper_closed
+[0;32m
+  ✅ Advisory found! (took 1.48s)
+[0m
+[0;35m╔════════════════════════════════════════════════════════════════════════════╗[0m
+[0;35m║                          GITHUB ADVISORY SUMMARY                            ║[0m
+[0;35m╠════════════════════════════════════════════════════════════════════════════╣[0m
+[0m║  GHSA ID: GHSA-jfh8-c2jp-5v3q                                              ║[0m
+[0m║  Severity: CRITICAL                                                        ║[0m
+[0m║  Published: 2021-12-10                                                     ║[0m
+[0m║  Packages: 0                                                               ║[0m
+[0;35m╚════════════════════════════════════════════════════════════════════════════╝[0m
+
+[1m[0;34m  📝 Summary:[0m
+[0m     Remote code injection in Log4j[0m
+[0;36m
+══════════════════════════════════════════════════════════════════════════════[0m
+[1m[0;36m  📊 Test Summary[0m
+[0;36m══════════════════════════════════════════════════════════════════════════════
+[0m
+[0;32m  ✅ NVD Scraper:    Success[0m
+[0;32m  ✅ GitHub Scraper: Success (Advisory found)[0m
+

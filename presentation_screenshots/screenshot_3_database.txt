@@ -1,0 +1,2 @@
+[0;31m❌ PostgreSQL is not running![0m
+[1;33m   Start it with: docker compose up -d[0m

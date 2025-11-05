@@ -1,0 +1,100 @@
+src/
+├── agents
+│   ├── analyzer_agent.py
+│   ├── base_agent.py
+│   ├── environment_builder
+│   │   ├── builder.py
+│   │   ├── cache.py
+│   │   ├── __init__.py
+│   │   ├── models.py
+│   │   ├── templates
+│   │   └── tools
+│   ├── feedback
+│   │   ├── analyzers
+│   │   └── __init__.py
+│   ├── generator_agent.py
+│   ├── __init__.py
+│   ├── orchestrator
+│   │   └── __init__.py
+│   ├── reporting
+│   │   ├── __init__.py
+│   │   └── templates
+│   ├── reporting_agent.py
+│   ├── scraper_agent.py
+│   ├── specialized_exploits
+│   │   ├── __init__.py
+│   │   └── tools
+│   ├── validator_agent.py
+│   ├── verifier
+│   │   ├── __init__.py
+│   │   └── tools
+│   └── vulnerability_identification
+│       ├── __init__.py
+│       └── tools
+├── api
+│   ├── auth.py
+│   ├── __init__.py
+│   ├── middleware
+│   │   ├── __init__.py
+│   │   └── rate_limit.py
+│   ├── models.py
+│   ├── routes
+│   │   ├── cache.py
+│   │   ├── __init__.py
+│   │   ├── metrics.py
+│   │   ├── patterns.py
+│   │   └── workflows.py
+│   └── server.py
+├── communication
+│   ├── agent_registry.py
+│   ├── __init__.py
+│   ├── message_broker.py
+│   ├── protocol.py
+│   └── redis_client.py
+├── config
+│   ├── __init__.py
+│   ├── prompts
+│   │   └── __init__.py
+│   └── settings.py
+├── data_ingestion
+│   ├── __init__.py
+│   ├── knowledge_module
+│   │   ├── database.py
+│   │   ├── __init__.py
+│   │   ├── models.py
+│   │   ├── repository.py
+│   │   └── vector_store.py
+│   └── scrapers
+│       ├── base_scraper.py
+│       ├── github_scraper.py
+│       ├── __init__.py
+│       ├── nvd_scraper.py
+│       └── reference_scraper.py
+├── docker_manager
+│   └── __init__.py
+├── __init__.py
+├── learning
+│   ├── feedback_loop.py
+│   ├── __init__.py
+│   ├── learning_engine.py
+│   ├── models.py
+│   └── pattern_library.py
+├── monitoring
+│   ├── __init__.py
+│   ├── metrics.py
+│   ├── prometheus_metrics.py
+│   └── tracing.py
+├── notifications
+│   ├── __init__.py
+│   ├── models.py
+│   └── notification_service.py
+├── orchestration
+│   ├── __init__.py
+│   ├── orchestrator.py
+│   ├── parallel_executor.py
+│   └── workflow.py
+├── reporting
+│   ├── html_generator.py
+│   └── pdf_generator.py
+├── ui
+│   ├── api

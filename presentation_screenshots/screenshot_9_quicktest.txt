@@ -1,0 +1,215 @@
+================================================================================
+Running Full Automated Test Suite
+================================================================================
+[0;34mStarting tests...[0m
+
+
+================================================================================
+AI AGENTIC POC GENERATOR - AUTOMATED TEST SUITE
+================================================================================
+Start Time: 2025-11-05 20:22:42
+================================================================================
+🚀 Starting Automated Testing...
+================================================================================
+
+Module Imports...
+  ✅ Configuration
+  ✅ Database Models
+  ✅ Repository
+  ✅ Message Broker
+  ✅ Protocol
+  ✅ NVD Scraper
+  ✅ GitHub Scraper
+  ✅ Orchestrator
+  ✅ Scraper Agent
+  ✅ Analyzer Agent
+  ✅ Generator Agent
+  ✅ Validator Agent
+  ✅ Reporting Agent
+  ✅ Environment Builder
+  ✅ Environment Cache
+  ✅ SQLi Template
+  ✅ Prometheus Metrics
+
+Configuration...
+  ✅ Load Settings
+  ✅ Check .env File
+
+Docker...
+  ✅ Docker Connection
+  ✅ List Containers (1 found)
+
+Database...
+  ❌ Database Connection: (psycopg2.OperationalError) connection to server at "localhost" (127.0.0.1), port 5432 failed: Connection refused
+	Is the server running on that host and accepting TCP/IP connections?
+
+(Background on this error at: https://sqlalche.me/e/20/e3q8)
+
+Redis...
+  ❌ Redis Connection: invalid username-password pair or user is disabled.
+
+Exploit Templates...
+  ✅ Load SQLi Template
+  ✅ Load XSS Template
+  ✅ Load RCE Template
+
+Utilities...
+  ✅ Prometheus Metrics
+  ✅ Python Version (Python 3.12.3)
+================================================================================
+AI AGENTIC POC GENERATOR - AUTOMATED TEST REPORT
+================================================================================
+Generated: 2025-11-05 20:22:44
+Total Duration: 1.59s
+
+================================================================================
+SUMMARY
+================================================================================
+Total Tests:   28
+✅ Passed:     26 (92.9%)
+❌ Failed:     2 (7.1%)
+⏭️  Skipped:    0 (0.0%)
+
+================================================================================
+MODULE IMPORTS
+================================================================================
+Passed: 17, Failed: 0, Skipped: 0
+--------------------------------------------------------------------------------
+✅ Import Configuration                               [0.251s]
+
+✅ Import Database Models                             [0.573s]
+
+✅ Import Repository                                  [0.148s]
+
+✅ Import Message Broker                              [0.123s]
+
+✅ Import Protocol                                    [0.000s]
+
+✅ Import NVD Scraper                                 [0.050s]
+
+✅ Import GitHub Scraper                              [0.001s]
+
+✅ Import Orchestrator                                [0.014s]
+
+✅ Import Scraper Agent                               [0.213s]
+
+✅ Import Analyzer Agent                              [0.006s]
+
+✅ Import Generator Agent                             [0.001s]
+
+✅ Import Validator Agent                             [0.081s]
+
+✅ Import Reporting Agent                             [0.001s]
+
+✅ Import Environment Builder                         [0.030s]
+
+✅ Import Environment Cache                           [0.006s]
+
+✅ Import SQLi Template                               [0.005s]
+
+✅ Import Prometheus Metrics                          [0.033s]
+
+================================================================================
+CONFIGURATION
+================================================================================
+Passed: 2, Failed: 0, Skipped: 0
+--------------------------------------------------------------------------------
+✅ Load Settings                                      [0.000s]
+   Database: localhost:5432
+   Redis: localhost:6379
+
+✅ Check .env File                                    [0.000s]
+   .env file found
+
+================================================================================
+DOCKER
+================================================================================
+Passed: 2, Failed: 0, Skipped: 0
+--------------------------------------------------------------------------------
+✅ Docker Connection                                  [0.023s]
+   Docker Version: 28.5.1
+   API Version: 1.51
+
+✅ List Containers                                    [0.006s]
+   Running containers: 1
+
+================================================================================
+DATABASE
+================================================================================
+Passed: 0, Failed: 1, Skipped: 0
+--------------------------------------------------------------------------------
+❌ Database Connection                                [0.021s]
+   Error: (psycopg2.OperationalError) connection to server at "localhost" (127.0.0.1), port 5432 failed: Connection refused
+   	Is the server running on that host and accepting TCP/IP connections?
+   
+   (Background on this error at: https://sqlalche.me/e/20/e3q8)
+   Is PostgreSQL running? Try: docker-compose up -d
+
+================================================================================
+REDIS
+================================================================================
+Passed: 0, Failed: 1, Skipped: 0
+--------------------------------------------------------------------------------
+❌ Redis Connection                                   [0.004s]
+   Error: invalid username-password pair or user is disabled.
+   Is Redis running? Try: docker-compose up -d
+
+================================================================================
+EXPLOIT TEMPLATES
+================================================================================
+Passed: 3, Failed: 0, Skipped: 0
+--------------------------------------------------------------------------------
+✅ Load SQLi Template                                 [0.000s]
+   Template Name: sqli
+   Containers: 2
+
+✅ Load XSS Template                                  [0.000s]
+   Template Name: xss
+   Containers: 1
+
+✅ Load RCE Template                                  [0.000s]
+   Template Name: rce
+   Containers: 1
+
+================================================================================
+UTILITIES
+================================================================================
+Passed: 2, Failed: 0, Skipped: 0
+--------------------------------------------------------------------------------
+✅ Prometheus Metrics                                 [0.002s]
+   Metrics recorded successfully
+
+✅ Python Version                                     [0.000s]
+   Python 3.12.3
+
+================================================================================
+RECOMMENDATIONS
+================================================================================
+⚠️  Some tests failed. Review the failures above and:
+   1. Ensure Docker is running: docker ps
+   2. Ensure services are up: docker-compose up -d
+   3. Check .env configuration
+   4. Review error messages for specific issues
+
+For more information, see:
+  - SETUP_GUIDE.md - Complete setup instructions
+  - TESTING_GUIDE.md - Comprehensive testing guide
+  - COMPREHENSIVE_DOCUMENTATION.md - Full technical documentation
+
+================================================================================
+
+📄 Full report saved to: test_report.txt
+
+================================================================================
+Testing Complete!
+================================================================================
+
+[0;32m✅ Test report generated: test_report.txt[0m
+
+[0;34mQuick summary:[0m
+SUMMARY
+================================================================================
+Total Tests:   28
+✅ Passed:     26 (92.9%)
+❌ Failed:     2 (7.1%)
+⏭️  Skipped:    0 (0.0%)

@@ -1,108 +1,107 @@
 ================================================================================
 AI AGENTIC POC GENERATOR - AUTOMATED TEST REPORT
 ================================================================================
-Generated: 2025-11-01 12:19:40
-Total Duration: 1.07s
+Generated: 2025-11-05 20:22:44
+Total Duration: 1.59s
 
 ================================================================================
 SUMMARY
 ================================================================================
-Total Tests:   30
-✅ Passed:     29 (96.7%)
-❌ Failed:     0 (0.0%)
-⏭️  Skipped:    1 (3.3%)
+Total Tests:   28
+✅ Passed:     26 (92.9%)
+❌ Failed:     2 (7.1%)
+⏭️  Skipped:    0 (0.0%)
 
 ================================================================================
 MODULE IMPORTS
 ================================================================================
 Passed: 17, Failed: 0, Skipped: 0
 --------------------------------------------------------------------------------
-✅ Import Configuration                               [0.145s]
+✅ Import Configuration                               [0.251s]
 
-✅ Import Database Models                             [0.369s]
+✅ Import Database Models                             [0.573s]
 
-✅ Import Repository                                  [0.079s]
+✅ Import Repository                                  [0.148s]
 
-✅ Import Message Broker                              [0.072s]
+✅ Import Message Broker                              [0.123s]
 
 ✅ Import Protocol                                    [0.000s]
 
-✅ Import NVD Scraper                                 [0.034s]
+✅ Import NVD Scraper                                 [0.050s]
 
 ✅ Import GitHub Scraper                              [0.001s]
 
-✅ Import Orchestrator                                [0.009s]
+✅ Import Orchestrator                                [0.014s]
 
-✅ Import Scraper Agent                               [0.171s]
+✅ Import Scraper Agent                               [0.213s]
 
-✅ Import Analyzer Agent                              [0.005s]
+✅ Import Analyzer Agent                              [0.006s]
 
 ✅ Import Generator Agent                             [0.001s]
 
-✅ Import Validator Agent                             [0.055s]
+✅ Import Validator Agent                             [0.081s]
 
 ✅ Import Reporting Agent                             [0.001s]
 
-✅ Import Environment Builder                         [0.021s]
+✅ Import Environment Builder                         [0.030s]
 
-✅ Import Environment Cache                           [0.002s]
+✅ Import Environment Cache                           [0.006s]
 
-✅ Import SQLi Template                               [0.003s]
+✅ Import SQLi Template                               [0.005s]
 
-✅ Import Prometheus Metrics                          [0.024s]
+✅ Import Prometheus Metrics                          [0.033s]
 
 ================================================================================
 CONFIGURATION
 ================================================================================
-Passed: 1, Failed: 0, Skipped: 1
+Passed: 2, Failed: 0, Skipped: 0
 --------------------------------------------------------------------------------
 ✅ Load Settings                                      [0.000s]
    Database: localhost:5432
    Redis: localhost:6379
 
-⏭️  Check .env File                                    [0.000s]
-   .env file not found - using defaults
+✅ Check .env File                                    [0.000s]
+   .env file found
 
 ================================================================================
 DOCKER
 ================================================================================
 Passed: 2, Failed: 0, Skipped: 0
 --------------------------------------------------------------------------------
-✅ Docker Connection                                  [0.019s]
-   Docker Version: 28.1.1+1
-   API Version: 1.49
+✅ Docker Connection                                  [0.023s]
+   Docker Version: 28.5.1
+   API Version: 1.51
 
-✅ List Containers                                    [0.007s]
-   Running containers: 2
+✅ List Containers                                    [0.006s]
+   Running containers: 1
 
 ================================================================================
 DATABASE
 ================================================================================
-Passed: 2, Failed: 0, Skipped: 0
+Passed: 0, Failed: 1, Skipped: 0
 --------------------------------------------------------------------------------
-✅ Database Connection                                [0.034s]
-   PostgreSQL Version: PostgreSQL 15.14 (Debian 15.14-1.pgdg12+1) on x86_...
-
-✅ pgvector Extension                                 [0.001s]
-   pgvector is installed
+❌ Database Connection                                [0.021s]
+   Error: (psycopg2.OperationalError) connection to server at "localhost" (127.0.0.1), port 5432 failed: Connection refused
+   	Is the server running on that host and accepting TCP/IP connections?
+   
+   (Background on this error at: https://sqlalche.me/e/20/e3q8)
+   Is PostgreSQL running? Try: docker-compose up -d
 
 ================================================================================
 REDIS
 ================================================================================
-Passed: 2, Failed: 0, Skipped: 0
+Passed: 0, Failed: 1, Skipped: 0
 --------------------------------------------------------------------------------
-✅ Redis Connection                                   [0.006s]
-   Redis PING successful
-
-✅ Redis Set/Get                                      [0.008s]
-   Set and Get operations work
+❌ Redis Connection                                   [0.004s]
+   Error: invalid username-password pair or user is disabled.
+   Is Redis running? Try: docker-compose up -d
 
 ================================================================================
 EXPLOIT TEMPLATES
 ================================================================================
 Passed: 3, Failed: 0, Skipped: 0
 --------------------------------------------------------------------------------
-✅ Load SQLi Template                                 [0.003s]
+✅ Load SQLi Template                                 [0.000s]
    Template Name: sqli
    Containers: 2
 
@@ -119,7 +118,7 @@ UTILITIES
 ================================================================================
 Passed: 2, Failed: 0, Skipped: 0
 --------------------------------------------------------------------------------
-✅ Prometheus Metrics                                 [0.000s]
+✅ Prometheus Metrics                                 [0.002s]
    Metrics recorded successfully
 
 ✅ Python Version                                     [0.000s]
@@ -128,9 +127,11 @@ Passed: 2, Failed: 0, Skipped: 0
 ================================================================================
 RECOMMENDATIONS
 ================================================================================
-✅ All enabled tests passed!
-ℹ️  Some tests were skipped (usually due to missing API keys or Docker).
-   This is normal - see TESTING_GUIDE.md for details.
+⚠️  Some tests failed. Review the failures above and:
+   1. Ensure Docker is running: docker ps
+   2. Ensure services are up: docker-compose up -d
+   3. Check .env configuration
+   4. Review error messages for specific issues
 
 For more information, see:
   - SETUP_GUIDE.md - Complete setup instructions
