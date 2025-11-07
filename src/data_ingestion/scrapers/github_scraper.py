@@ -129,8 +129,9 @@ class GitHubScraper(BaseScraper):
             advisories = data.get("data", {}).get("securityAdvisories", {}).get("nodes", [])
 
             if not advisories:
-                logger.info("no_github_advisory_found", cve_id=cve_id)
-                return None
+                # Fallback to REST API to check for unreviewed advisories
+                logger.info("no_reviewed_advisory_found_trying_rest_api", cve_id=cve_id)
+                return await self._scrape_advisory_via_rest_api(cve_id)
 
             advisory = advisories[0]
             logger.info("github_advisory_fetched", cve_id=cve_id, ghsa_id=advisory.get("ghsaId"))
@@ -145,6 +146,95 @@ class GitHubScraper(BaseScraper):
                 f"Failed to scrape GitHub advisory for {cve_id}",
                 details={"cve_id": cve_id, "error": str(e)},
             )
+
+    async def _scrape_advisory_via_rest_api(self, cve_id: str) -> Optional[dict[str, Any]]:
+        """
+        Fallback method to search for advisories (including unreviewed) via REST API.
+
+        The GraphQL securityAdvisories query only returns reviewed advisories.
+        The REST API /advisories endpoint includes both reviewed and unreviewed advisories.
+
+        Args:
+            cve_id: CVE identifier
+
+        Returns:
+            Dictionary containing advisory data or None if not found
+
+        Raises:
+            GitHubAPIException: If API request fails
+        """
+        try:
+            # Use REST API to search for advisory by CVE ID
+            response = await self.get(
+                f"{self.GITHUB_REST_API}/advisories",
+                params={"cve_id": cve_id},
+            )
+
+            advisories = response.json()
+
+            if not advisories:
+                logger.info("no_github_advisory_found", cve_id=cve_id)
+                return None
+
+            # Take the first matching advisory
+            advisory = advisories[0]
+            logger.info(
+                "github_advisory_fetched_via_rest",
+                cve_id=cve_id,
+                ghsa_id=advisory.get("ghsa_id"),
+                reviewed=advisory.get("type") == "reviewed"
+            )
+
+            # Convert REST API response to GraphQL-like format for normalization
+            return self._normalize_rest_advisory_data(advisory, cve_id)
+
+        except Exception as e:
+            logger.exception("github_rest_advisory_scrape_failed", cve_id=cve_id, error=str(e))
+            raise GitHubAPIException(
+                f"Failed to scrape GitHub advisory via REST API for {cve_id}",
+                details={"cve_id": cve_id, "error": str(e)},
+            )
+
+    def _normalize_rest_advisory_data(self, advisory: dict[str, Any], cve_id: str) -> dict[str, Any]:
+        """
+        Normalize REST API advisory data to match GraphQL format.
+
+        The REST API returns different field names than GraphQL, so we map them here.
+        """
+        # Extract affected packages/vulnerabilities
+        affected_packages = []
+        for vuln in advisory.get("vulnerabilities", []):
+            package = vuln.get("package", {})
+            affected_packages.append({
+                "name": package.get("name"),
+                "ecosystem": package.get("ecosystem"),
+                "vulnerable_range": vuln.get("vulnerable_version_range"),
+                "patched_version": vuln.get("patched_versions"),
+            })
+
+        # Extract references
+        # REST API returns references as a list of strings (URLs), not dicts
+        raw_references = advisory.get("references", [])
+        if raw_references and isinstance(raw_references[0], str):
+            # Already a list of URLs
+            references = raw_references
+        else:
+            # List of dicts with 'url' key (shouldn't happen in REST API)
+            references = [ref.get("url") for ref in raw_references]
+
+        return {
+            "cve_id": cve_id,
+            "ghsa_id": advisory.get("ghsa_id"),
+            "summary": advisory.get("summary"),
+            "description": advisory.get("description"),
+            "severity": advisory.get("severity"),
+            "published_at": advisory.get("published_at"),
+            "updated_at": advisory.get("updated_at"),
+            "withdrawn_at": advisory.get("withdrawn_at"),
+            "affected_packages": affected_packages,
+            "references": references,
+            "raw_data": advisory,
+        }
 
     def _normalize_advisory_data(self, advisory: dict[str, Any], cve_id: str) -> dict[str, Any]:
         """Normalize GitHub advisory data."""
