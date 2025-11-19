@@ -1,9 +1,0 @@
-=== DOCKER CONTAINERS ===
-NAMES                    IMAGE                    STATUS                   PORTS
-poc-generator-postgres   pgvector/pgvector:pg15   Exited (1) 2 hours ago   
-poc-generator-redis      redis:7-alpine           Up 2 hours (healthy)     0.0.0.0:6379->6379/tcp, [::]:6379->6379/tcp
-
-=== DOCKER IMAGES ===
-REPOSITORY          TAG        SIZE      CREATED AT
-redis               7-alpine   41.4MB    2025-11-03 19:39:59 +0200 EET
-pgvector/pgvector   pg15       434MB     2025-09-05 03:57:15 +0300 EEST
