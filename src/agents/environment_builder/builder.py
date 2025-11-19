@@ -70,11 +70,19 @@ class EnvironmentBuilder:
 
         # Import and register templates
         try:
-            from src.agents.environment_builder.templates import sqli_template, xss_template, rce_template
+            from src.agents.environment_builder.templates import (
+                sqli_template,
+                xss_template,
+                rce_template,
+                postgresql_template,
+                redis_template,
+            )
 
             self.register_template(sqli_template.get_template())
             self.register_template(xss_template.get_template())
             self.register_template(rce_template.get_template())
+            self.register_template(postgresql_template.get_template())
+            self.register_template(redis_template.get_template())
 
             self.logger.info("templates_loaded", count=len(self.templates))
 
