@@ -245,6 +245,42 @@ class SimpleWorkflowRunner:
                 "affected_vendor": "Example Corp",
                 "affected_versions": ["5.0"],
             },
+            "directory_traversal": {
+                "description": "Directory traversal vulnerability allows reading arbitrary files on the server",
+                "vulnerability_type": "Directory Traversal",
+                "severity": "HIGH",
+                "cvss_score": 7.5,
+                "cvss_vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N",
+                "cwe_id": "CWE-22",
+                "cwe_name": "Path Traversal",
+                "affected_product": "Example File Server",
+                "affected_vendor": "Example Corp",
+                "affected_versions": ["6.0", "6.1"],
+            },
+            "ssrf": {
+                "description": "Server-side request forgery allows attackers to make requests from the server",
+                "vulnerability_type": "Server-Side Request Forgery",
+                "severity": "HIGH",
+                "cvss_score": 8.6,
+                "cvss_vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:C/C:H/I:N/A:N",
+                "cwe_id": "CWE-918",
+                "cwe_name": "Server-Side Request Forgery (SSRF)",
+                "affected_product": "Example API Gateway",
+                "affected_vendor": "Example Corp",
+                "affected_versions": ["7.0"],
+            },
+            "deserialization": {
+                "description": "Unsafe deserialization allows arbitrary code execution via malicious serialized objects",
+                "vulnerability_type": "Deserialization",
+                "severity": "CRITICAL",
+                "cvss_score": 9.8,
+                "cvss_vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+                "cwe_id": "CWE-502",
+                "cwe_name": "Deserialization of Untrusted Data",
+                "affected_product": "Example Java Application",
+                "affected_vendor": "Example Corp",
+                "affected_versions": ["8.0", "8.1", "8.2"],
+            },
         }
 
         base_data = mock_data.get(vuln_type.lower(), mock_data["sqli"])
@@ -460,6 +496,12 @@ class SimpleWorkflowRunner:
             return self.generator._generate_xss_exploit(cve_id, analysis, target_url)
         elif "rce" in vuln_type or "remote code execution" in vuln_type:
             return self.generator._generate_rce_exploit(cve_id, analysis, target_url)
+        elif "directory traversal" in vuln_type or "path traversal" in vuln_type:
+            return self.generator._generate_directory_traversal_exploit(cve_id, analysis, target_url)
+        elif "ssrf" in vuln_type or "server-side request forgery" in vuln_type:
+            return self.generator._generate_ssrf_exploit(cve_id, analysis, target_url)
+        elif "deserialization" in vuln_type:
+            return self.generator._generate_deserialization_exploit(cve_id, analysis, target_url)
         else:
             # Default to RCE for unknown types
             return self.generator._generate_rce_exploit(cve_id, analysis, target_url)
@@ -516,11 +558,14 @@ async def interactive_mode():
     print("="*80 + "\n")
 
     print("Available vulnerability types:")
-    print("  1. sqli         - SQL Injection")
-    print("  2. xss          - Cross-Site Scripting")
-    print("  3. rce          - Remote Code Execution")
-    print("  4. postgresql   - PostgreSQL SQL Injection")
-    print("  5. redis        - Redis Unauthorized Access")
+    print("  1. sqli                - SQL Injection")
+    print("  2. xss                 - Cross-Site Scripting")
+    print("  3. rce                 - Remote Code Execution")
+    print("  4. postgresql          - PostgreSQL SQL Injection")
+    print("  5. redis               - Redis Unauthorized Access")
+    print("  6. directory_traversal - Directory/Path Traversal")
+    print("  7. ssrf                - Server-Side Request Forgery")
+    print("  8. deserialization     - Unsafe Deserialization")
 
     print("\nExamples:")
     print("  CVE ID: CVE-2024-TEST-001")
@@ -575,11 +620,14 @@ Examples:
   python simple_workflow_runner.py --interactive
 
 Supported Types:
-  sqli        - SQL Injection
-  xss         - Cross-Site Scripting
-  rce         - Remote Code Execution
-  postgresql  - PostgreSQL SQL Injection
-  redis       - Redis Unauthorized Access
+  sqli                - SQL Injection
+  xss                 - Cross-Site Scripting
+  rce                 - Remote Code Execution
+  postgresql          - PostgreSQL SQL Injection
+  redis               - Redis Unauthorized Access
+  directory_traversal - Directory/Path Traversal
+  ssrf                - Server-Side Request Forgery
+  deserialization     - Unsafe Deserialization
         """,
     )
 
@@ -592,7 +640,7 @@ Supported Types:
     parser.add_argument(
         "--type",
         type=str,
-        choices=["sqli", "xss", "rce", "postgresql", "redis"],
+        choices=["sqli", "xss", "rce", "postgresql", "redis", "directory_traversal", "ssrf", "deserialization"],
         help="Vulnerability type",
     )
 
