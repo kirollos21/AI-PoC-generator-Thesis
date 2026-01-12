@@ -22,6 +22,7 @@ Usage:
 """
 
 import argparse
+import asyncio
 import os
 import sys
 import time
@@ -30,7 +31,7 @@ import tempfile
 import shutil
 from datetime import datetime
 from pathlib import Path
-from typing import Optional, Dict, Any
+from typing import Optional, Dict, Any, List
 
 # Add project to path
 sys.path.insert(0, str(Path(__file__).parent))
@@ -202,19 +203,31 @@ class DemoPipeline:
 
     TOTAL_STEPS = 9  # Added LLM Analysis step
 
-    def __init__(self, cve_id: str, skip_validation: bool = False, auto_mode: bool = False):
+    def __init__(
+        self,
+        cve_id: str,
+        skip_validation: bool = False,
+        auto_mode: bool = False,
+        use_vffinder: bool = False,
+        use_feedback_loop: bool = False,
+        max_iterations: int = 5,
+    ):
         self.cve_id = cve_id
         self.skip_validation = skip_validation
         self.auto_mode = auto_mode
+        self.use_vffinder = use_vffinder  # Use VFFinder analyzer instead of DemoAnalyzer
+        self.use_feedback_loop = use_feedback_loop  # Enable iterative feedback loop
+        self.max_iterations = max_iterations
         self.cve_data = CVE_DATABASE.get(cve_id, self._create_mock_cve(cve_id))
         self.exploit_code = None
         self.container_id = None
         self.target_url = None
         self.validation_result = None
-        self.generation_method = None  # 'llm' or 'template'
+        self.generation_method = None  # 'llm', 'template', or 'feedback_loop'
         self.llm_model = None
         self.source_code_context = None  # Fetched from GitHub
-        self.analysis_context = None  # From DemoAnalyzer (LLM-based)
+        self.analysis_context = None  # From DemoAnalyzer or VFFinderAnalyzer (LLM-based)
+        self.feedback_loop_result = None  # Results from feedback loop iterations
 
     def _create_mock_cve(self, cve_id: str) -> dict:
         """Create mock CVE data for unknown CVEs."""
@@ -386,16 +399,21 @@ class DemoPipeline:
 
     def step_4_llm_analysis(self):
         """Step 4: LLM-based vulnerability analysis (AnalyzerAgent - delegated by orchestrator)."""
-        print(Colors.step(4, self.TOTAL_STEPS, "LLM ANALYSIS - Deep Vulnerability Analysis"))
+        analyzer_name = "VFFinderAnalyzer" if self.use_vffinder else "DemoAnalyzer"
+        print(Colors.step(4, self.TOTAL_STEPS, f"LLM ANALYSIS - Deep Vulnerability Analysis ({analyzer_name})"))
         print()
 
-        print(f"  {Colors.info('Initializing DemoAnalyzer (LLM-based)...')}")
+        print(f"  {Colors.info(f'Initializing {analyzer_name} (LLM-based)...')}")
 
         try:
-            from src.agents.specialized_exploits.demo_analyzer import DemoAnalyzer
             from src.agents.specialized_exploits import AnalysisContext
 
-            analyzer = DemoAnalyzer(llm_provider="anthropic")
+            if self.use_vffinder:
+                from src.agents.specialized_exploits import VFFinderAnalyzer
+                analyzer = VFFinderAnalyzer(llm_provider="anthropic")
+            else:
+                from src.agents.specialized_exploits.demo_analyzer import DemoAnalyzer
+                analyzer = DemoAnalyzer(llm_provider="anthropic")
 
             if not analyzer.client:
                 print(f"  {Colors.warning('LLM not configured - skipping deep analysis')}")
@@ -403,7 +421,7 @@ class DemoPipeline:
                 self.analysis_context = None
                 return
 
-            print(f"  {Colors.success('DemoAnalyzer ready')}")
+            print(f"  {Colors.success(f'{analyzer_name} ready')}")
             print()
 
             # Prepare source code for analysis
@@ -421,6 +439,7 @@ class DemoPipeline:
   │  Has Source:    {('Yes - ' + str(len(source_code or '')) + ' chars') if source_code else 'No':<48} │
   │  Language:      {language or 'N/A':<48} │
   │  Provider:      Anthropic (Claude)                                 │
+  │  Analyzer:      {analyzer_name:<48} │
   └────────────────────────────────────────────────────────────────────┘{Colors.END}"""
             print(analysis_box)
 
@@ -440,7 +459,10 @@ class DemoPipeline:
 
             analysis_time = time.time() - start_time
 
-            if result.get("analyzed_with_llm"):
+            # Check if analysis was successful (different key for VFFinder)
+            analyzed_successfully = result.get("analyzed_with_llm") or result.get("analyzed_with_vffinder")
+
+            if analyzed_successfully:
                 print(f"  {Colors.success(f'Analysis complete in {analysis_time:.2f}s')}")
 
                 # Create AnalysisContext from result
@@ -466,15 +488,32 @@ class DemoPipeline:
   └────────────────────────────────────────────────────────────────────┘{Colors.END}"""
                 print(result_box)
 
-                # Show attack vectors
-                attack_vectors = result.get('attack_vectors', [])
-                if attack_vectors:
-                    print(f"\n  {Colors.BOLD}🎯 Identified Attack Vectors:{Colors.END}")
-                    for av in attack_vectors[:3]:
-                        if isinstance(av, dict):
-                            print(f"     • {av.get('vector_type', 'Unknown')}: {av.get('description', '')[:50]}...")
-                        else:
-                            print(f"     • {str(av)[:60]}...")
+                # Show VFFinder-specific results (if available)
+                if self.use_vffinder and result.get("analyzed_with_vffinder"):
+                    attack_vector = result.get('attack_vector', '')
+                    root_cause = result.get('root_cause', '')
+                    matched_functions = result.get('matched_functions', [])
+
+                    if attack_vector:
+                        print(f"\n  {Colors.BOLD}🎯 Attack Vector:{Colors.END}")
+                        print(f"     {attack_vector[:70]}")
+                    if root_cause:
+                        print(f"\n  {Colors.BOLD}🔍 Root Cause:{Colors.END}")
+                        print(f"     {root_cause[:70]}")
+                    if matched_functions:
+                        print(f"\n  {Colors.BOLD}⚠️  Vulnerable Functions:{Colors.END}")
+                        for func in matched_functions[:3]:
+                            print(f"     • {func[:65]}")
+                else:
+                    # Show traditional attack vectors
+                    attack_vectors = result.get('attack_vectors', [])
+                    if attack_vectors:
+                        print(f"\n  {Colors.BOLD}🎯 Identified Attack Vectors:{Colors.END}")
+                        for av in attack_vectors[:3]:
+                            if isinstance(av, dict):
+                                print(f"     • {av.get('vector_type', 'Unknown')}: {av.get('description', '')[:50]}...")
+                            else:
+                                print(f"     • {str(av)[:60]}...")
 
                 # Show exploit strategy preview
                 strategy = result.get('exploit_strategy', '')
@@ -611,6 +650,9 @@ class DemoPipeline:
         llm_enabled = orchestrator.config.use_llm and len(orchestrator.llm_agents) > 0
         llm_provider = orchestrator.config.llm_provider if llm_enabled else "N/A"
 
+        # Show feedback loop status
+        feedback_status = "Enabled" if self.use_feedback_loop else "Disabled"
+
         params_box = f"""
   {Colors.CYAN}┌────────────────────────────────────────────────────────────────────┐
   │ {Colors.BOLD}Generation Parameters{Colors.END}{Colors.CYAN}                                            │
@@ -621,6 +663,7 @@ class DemoPipeline:
   │  Target File:   /etc/passwd                                        │
   │  LLM Enabled:   {str(llm_enabled):<48} │
   │  LLM Provider:  {llm_provider:<48} │
+  │  Feedback Loop: {feedback_status:<48} │
   └────────────────────────────────────────────────────────────────────┘{Colors.END}"""
         print(params_box)
 
@@ -1055,18 +1098,26 @@ Examples:
     python demo_full_pipeline.py --auto               # Automatic (no pauses)
     python demo_full_pipeline.py --cve CVE-2019-5418  # Specific CVE
     python demo_full_pipeline.py --skip-validation    # Skip Docker/execution
+    python demo_full_pipeline.py --feedback-loop      # Enable iterative feedback loop
+    python demo_full_pipeline.py --feedback-loop --max-iterations 3
 """
     )
     parser.add_argument("--cve", default="CVE-2019-5418", help="CVE ID to demonstrate")
     parser.add_argument("--skip-validation", action="store_true", help="Skip environment and validation steps")
     parser.add_argument("--auto", action="store_true", help="Run without pauses")
+    parser.add_argument("--vffinder", action="store_true", help="Use VFFinder analyzer instead of DemoAnalyzer")
+    parser.add_argument("--feedback-loop", action="store_true", help="Enable iterative feedback loop for exploit refinement")
+    parser.add_argument("--max-iterations", type=int, default=5, help="Maximum iterations for feedback loop (default: 5)")
     args = parser.parse_args()
 
     try:
         demo = DemoPipeline(
             cve_id=args.cve,
             skip_validation=args.skip_validation,
-            auto_mode=args.auto
+            auto_mode=args.auto,
+            use_vffinder=args.vffinder,
+            use_feedback_loop=args.feedback_loop,
+            max_iterations=args.max_iterations,
         )
         demo.run()
     except KeyboardInterrupt:

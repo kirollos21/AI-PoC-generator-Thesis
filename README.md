@@ -32,7 +32,10 @@ The AI Agentic PoC Generator is a sophisticated security research platform that:
 
 ### Core Capabilities
 - **Multi-Agent Architecture** - 5 specialized agents working together
-- **Intelligent Analysis** - LLM-powered vulnerability understanding
+- **Intelligent Analysis** - LLM-powered vulnerability understanding with VFFinder integration
+  - **VFFinder** (ASE'24) - Advanced entity extraction for precise function-level vulnerability identification
+  - Structured CVE entity extraction (Attack Vector, Root Cause, Impact)
+  - Code-level function matching with confidence scoring
 - **Pattern Learning** - Builds reusable exploit patterns from successes
 - **Environment Caching** - 50-100x speedup with cached Docker environments
 - **Parallel Execution** - Process multiple CVEs concurrently (5x throughput)
@@ -308,6 +311,8 @@ poc-generator/
 ## Documentation
 
 - **[PROJECT_DOCUMENTATION.md](PROJECT_DOCUMENTATION.md)** - Complete technical documentation
+- **[VFFinder Integration](docs/VFFINDER_INTEGRATION.md)** - Advanced LLM-powered vulnerability analysis (ASE'24)
+- **[VFFinder Summary](VFFINDER_SUMMARY.md)** - Quick overview of VFFinder integration
 - **API Docs** - http://localhost:8000/docs (when running)
 
 ---
