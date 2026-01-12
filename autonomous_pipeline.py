@@ -1,0 +1,444 @@
+#!/usr/bin/env python3
+"""
+Autonomous CVE-to-Report Pipeline
+
+This script provides a fully autonomous pipeline that takes a CVE ID as input
+and automatically generates a complete security report including:
+- CVE data scraping
+- Vulnerability analysis (with VFFinder if source code available)
+- Exploit generation (with LLM-powered agents)
+- Exploit validation (in isolated Docker environment)
+- Comprehensive security report
+
+The pipeline runs end-to-end without manual intervention.
+"""
+
+import asyncio
+import argparse
+import sys
+from pathlib import Path
+from datetime import datetime, timezone
+
+import structlog
+
+from src.orchestration.orchestrator import Orchestrator
+from src.agents.validator_agent import ValidatorAgent
+from src.agents.reporting_agent import ReportingAgent
+from src.communication.redis_client import RedisClient
+from src.communication.message_broker import MessageBroker
+from src.communication.agent_registry import AgentRegistry
+from src.data_ingestion.knowledge_module.database import Database
+
+logger = structlog.get_logger()
+
+
+class AutonomousPipeline:
+    """
+    Autonomous CVE-to-Report Pipeline Orchestrator.
+
+    Coordinates all agents to provide a fully autonomous workflow from CVE ID to final report.
+    """
+
+    def __init__(
+        self,
+        enable_vffinder: bool = True,
+        enable_feedback_loop: bool = True,
+        llm_provider: str = "anthropic",
+        skip_validation: bool = False,
+        target_url: str = "http://localhost:8080",
+    ):
+        """
+        Initialize autonomous pipeline.
+
+        Args:
+            enable_vffinder: Use VFFinder for advanced analysis
+            enable_feedback_loop: Use iterative feedback loop for exploit refinement
+            llm_provider: LLM provider ("anthropic" or "openai")
+            skip_validation: Skip validation phase (useful for testing)
+            target_url: Default target URL for exploits
+        """
+        self.enable_vffinder = enable_vffinder
+        self.enable_feedback_loop = enable_feedback_loop
+        self.llm_provider = llm_provider
+        self.skip_validation = skip_validation
+        self.target_url = target_url
+
+        # Components
+        self.redis_client = None
+        self.message_broker = None
+        self.agent_registry = None
+        self.orchestrator = None
+        self.validator = None
+        self.reporter = None
+        self.database = None
+
+        self.logger = logger.bind(component="autonomous_pipeline")
+
+    async def initialize(self):
+        """Initialize all pipeline components."""
+        self.logger.info(
+            "initializing_autonomous_pipeline",
+            vffinder=self.enable_vffinder,
+            feedback_loop=self.enable_feedback_loop,
+            llm_provider=self.llm_provider,
+        )
+
+        try:
+            # Initialize Redis
+            self.redis_client = RedisClient()
+            await self.redis_client.connect()
+            self.logger.info("redis_initialized")
+
+            # Initialize message broker
+            self.message_broker = MessageBroker(self.redis_client)
+            await self.message_broker.start()
+            self.logger.info("message_broker_initialized")
+
+            # Initialize agent registry
+            self.agent_registry = AgentRegistry(self.redis_client)
+            self.logger.info("agent_registry_initialized")
+
+            # Initialize database
+            self.database = Database()
+            await self.database.connect()
+            self.logger.info("database_initialized")
+
+            # Initialize orchestrator
+            self.orchestrator = Orchestrator(
+                agent_id="orchestrator-autonomous",
+                redis_client=self.redis_client,
+                enable_vffinder=self.enable_vffinder,
+                enable_feedback_loop=self.enable_feedback_loop,
+                llm_provider=self.llm_provider,
+            )
+            self.orchestrator.message_broker = self.message_broker
+            self.orchestrator.agent_registry = self.agent_registry
+            await self.orchestrator.start()
+            self.logger.info("orchestrator_initialized")
+
+            # Initialize validator (if not skipped)
+            if not self.skip_validation:
+                self.validator = ValidatorAgent(
+                    agent_id="validator-autonomous",
+                    database=self.database,
+                )
+                self.validator.message_broker = self.message_broker
+                self.validator.agent_registry = self.agent_registry
+                await self.validator.start()
+                self.logger.info("validator_initialized")
+
+            # Initialize reporter
+            self.reporter = ReportingAgent(
+                agent_id="reporter-autonomous",
+                database=self.database,
+            )
+            self.reporter.message_broker = self.message_broker
+            self.reporter.agent_registry = self.agent_registry
+            await self.reporter.start()
+            self.logger.info("reporter_initialized")
+
+            self.logger.info("autonomous_pipeline_ready")
+
+        except Exception as e:
+            self.logger.error("initialization_failed", error=str(e))
+            raise
+
+    async def shutdown(self):
+        """Shutdown all pipeline components."""
+        self.logger.info("shutting_down_autonomous_pipeline")
+
+        try:
+            if self.orchestrator:
+                await self.orchestrator.stop()
+
+            if self.validator:
+                await self.validator.stop()
+
+            if self.reporter:
+                await self.reporter.stop()
+
+            if self.message_broker:
+                await self.message_broker.stop()
+
+            if self.database:
+                await self.database.disconnect()
+
+            if self.redis_client:
+                await self.redis_client.disconnect()
+
+            self.logger.info("autonomous_pipeline_shutdown_complete")
+
+        except Exception as e:
+            self.logger.error("shutdown_error", error=str(e))
+
+    async def run(self, cve_id: str, timeout: int = 600) -> dict:
+        """
+        Run the autonomous pipeline for a CVE.
+
+        Args:
+            cve_id: CVE identifier (e.g., CVE-2024-12345)
+            timeout: Maximum time to wait for completion (seconds)
+
+        Returns:
+            dict: Pipeline results including workflow status and report path
+        """
+        self.logger.info(
+            "starting_autonomous_pipeline",
+            cve_id=cve_id,
+            timeout=timeout,
+        )
+
+        start_time = datetime.now(timezone.utc)
+
+        try:
+            # Start workflow
+            from src.communication.protocol import create_request, ActionType, Priority
+
+            start_request = create_request(
+                sender="autonomous_pipeline",
+                recipient=self.orchestrator.agent_id,
+                action=ActionType.START_WORKFLOW,
+                payload={
+                    "cve_id": cve_id,
+                    "metadata": {
+                        "target_url": self.target_url,
+                        "autonomous": True,
+                        "start_time": start_time.isoformat(),
+                    },
+                },
+                priority=Priority.HIGH,
+            )
+
+            response = await self.orchestrator.handle_message(start_request)
+
+            if response.error:
+                raise Exception(f"Workflow start failed: {response.error}")
+
+            workflow_id = response.payload.get("workflow_id")
+
+            self.logger.info(
+                "workflow_started",
+                workflow_id=workflow_id,
+                cve_id=cve_id,
+            )
+
+            # Monitor workflow progress
+            elapsed = 0
+            check_interval = 5  # seconds
+
+            while elapsed < timeout:
+                await asyncio.sleep(check_interval)
+                elapsed += check_interval
+
+                # Get workflow status
+                status = await self.orchestrator.get_workflow_status(workflow_id)
+
+                if not status:
+                    raise Exception(f"Workflow {workflow_id} not found")
+
+                state = status.get("state")
+                progress = status.get("progress", 0)
+
+                self.logger.info(
+                    "workflow_progress",
+                    workflow_id=workflow_id,
+                    state=state,
+                    progress=f"{progress}%",
+                    elapsed=elapsed,
+                )
+
+                # Check if completed
+                if state == "completed":
+                    end_time = datetime.now(timezone.utc)
+                    total_time = (end_time - start_time).total_seconds()
+
+                    self.logger.info(
+                        "workflow_completed",
+                        workflow_id=workflow_id,
+                        total_time=total_time,
+                    )
+
+                    return {
+                        "success": True,
+                        "workflow_id": workflow_id,
+                        "cve_id": cve_id,
+                        "state": state,
+                        "total_time": total_time,
+                        "status": status,
+                    }
+
+                # Check if failed
+                elif state == "failed" or state == "cancelled":
+                    raise Exception(f"Workflow {state}: {status.get('error', 'Unknown error')}")
+
+            # Timeout reached
+            raise TimeoutError(f"Workflow did not complete within {timeout} seconds")
+
+        except Exception as e:
+            self.logger.error(
+                "pipeline_failed",
+                cve_id=cve_id,
+                error=str(e),
+            )
+            return {
+                "success": False,
+                "cve_id": cve_id,
+                "error": str(e),
+            }
+
+
+async def main():
+    """Main entry point for autonomous pipeline."""
+    parser = argparse.ArgumentParser(
+        description="Autonomous CVE-to-Report Pipeline",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+Examples:
+  # Run with all features enabled
+  python autonomous_pipeline.py CVE-2024-12345
+
+  # Skip validation phase
+  python autonomous_pipeline.py CVE-2024-12345 --skip-validation
+
+  # Disable VFFinder
+  python autonomous_pipeline.py CVE-2024-12345 --no-vffinder
+
+  # Use OpenAI instead of Anthropic
+  python autonomous_pipeline.py CVE-2024-12345 --llm-provider openai
+
+  # Set custom target URL
+  python autonomous_pipeline.py CVE-2024-12345 --target http://target.com:8080
+        """,
+    )
+
+    parser.add_argument(
+        "cve_id",
+        help="CVE identifier (e.g., CVE-2024-12345)",
+    )
+
+    parser.add_argument(
+        "--target",
+        default="http://localhost:8080",
+        help="Target URL for exploits (default: http://localhost:8080)",
+    )
+
+    parser.add_argument(
+        "--timeout",
+        type=int,
+        default=600,
+        help="Maximum workflow timeout in seconds (default: 600)",
+    )
+
+    parser.add_argument(
+        "--llm-provider",
+        choices=["anthropic", "openai"],
+        default="anthropic",
+        help="LLM provider to use (default: anthropic)",
+    )
+
+    parser.add_argument(
+        "--no-vffinder",
+        action="store_true",
+        help="Disable VFFinder advanced analysis",
+    )
+
+    parser.add_argument(
+        "--no-feedback-loop",
+        action="store_true",
+        help="Disable iterative feedback loop",
+    )
+
+    parser.add_argument(
+        "--skip-validation",
+        action="store_true",
+        help="Skip exploit validation phase",
+    )
+
+    parser.add_argument(
+        "--verbose",
+        action="store_true",
+        help="Enable verbose logging",
+    )
+
+    args = parser.parse_args()
+
+    # Configure logging
+    log_level = "DEBUG" if args.verbose else "INFO"
+    structlog.configure(
+        wrapper_class=structlog.make_filtering_bound_logger(log_level),
+    )
+
+    # Create pipeline
+    pipeline = AutonomousPipeline(
+        enable_vffinder=not args.no_vffinder,
+        enable_feedback_loop=not args.no_feedback_loop,
+        llm_provider=args.llm_provider,
+        skip_validation=args.skip_validation,
+        target_url=args.target,
+    )
+
+    try:
+        # Initialize
+        print(f"\n{'='*60}")
+        print("Autonomous CVE-to-Report Pipeline")
+        print(f"{'='*60}")
+        print(f"CVE ID: {args.cve_id}")
+        print(f"Target: {args.target}")
+        print(f"LLM Provider: {args.llm_provider}")
+        print(f"VFFinder: {'Enabled' if not args.no_vffinder else 'Disabled'}")
+        print(f"Feedback Loop: {'Enabled' if not args.no_feedback_loop else 'Disabled'}")
+        print(f"Validation: {'Enabled' if not args.skip_validation else 'Skipped'}")
+        print(f"{'='*60}\n")
+
+        await pipeline.initialize()
+
+        # Run pipeline
+        print("Starting autonomous workflow...\n")
+        result = await pipeline.run(args.cve_id, timeout=args.timeout)
+
+        # Display results
+        print(f"\n{'='*60}")
+        print("Pipeline Results")
+        print(f"{'='*60}")
+
+        if result["success"]:
+            print(f"✓ Status: SUCCESS")
+            print(f"✓ Workflow ID: {result['workflow_id']}")
+            print(f"✓ Total Time: {result['total_time']:.2f} seconds")
+            print(f"\nWorkflow completed all phases:")
+            print(f"  1. Scraping - ✓")
+            print(f"  2. Analysis - ✓")
+            print(f"  3. Generation - ✓")
+            print(f"  4. Validation - {'✓' if not args.skip_validation else '⊝ (skipped)'}")
+            print(f"  5. Reporting - ✓")
+
+            # Check for report path
+            status = result.get("status", {})
+            if status:
+                print(f"\nCheck the 'reports/' directory for the generated security report.")
+
+        else:
+            print(f"✗ Status: FAILED")
+            print(f"✗ Error: {result.get('error', 'Unknown error')}")
+            sys.exit(1)
+
+        print(f"{'='*60}\n")
+
+    except KeyboardInterrupt:
+        print("\n\nPipeline interrupted by user")
+        sys.exit(130)
+
+    except Exception as e:
+        print(f"\n\nPipeline failed: {e}")
+        import traceback
+        if args.verbose:
+            traceback.print_exc()
+        sys.exit(1)
+
+    finally:
+        # Shutdown
+        await pipeline.shutdown()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

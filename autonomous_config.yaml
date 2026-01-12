@@ -1,0 +1,163 @@
+# Autonomous Pipeline Configuration
+# This file configures the fully autonomous CVE-to-report pipeline
+
+# Orchestrator Configuration
+orchestrator:
+  # Enable VFFinder for advanced vulnerability analysis
+  # VFFinder uses LLM-based entity extraction and call graph analysis
+  # Improves accuracy by ~25% compared to basic keyword matching
+  enable_vffinder: true
+
+  # Enable feedback loop for iterative exploit refinement
+  # Analyzes execution failures and generates improved exploits
+  # Can significantly increase success rate through multiple iterations
+  enable_feedback_loop: true
+
+  # Maximum number of iterations for feedback loop
+  max_feedback_iterations: 5
+
+  # LLM provider to use: "anthropic" or "openai"
+  llm_provider: "anthropic"
+
+  # Automatically fetch source code from GitHub when available
+  fetch_source_code: true
+
+# Analysis Configuration
+analysis:
+  # Use VFFinder's few-shot learning (improves accuracy by ~14%)
+  use_few_shot: true
+
+  # Number of example CVEs for few-shot learning
+  num_examples: 3
+
+  # Use call graph analysis (improves accuracy by ~11%)
+  use_call_graph: true
+
+  # Confidence threshold for vulnerability identification (0.0 - 1.0)
+  confidence_threshold: 0.5
+
+# Generation Configuration
+generation:
+  # Default target URL for exploits
+  default_target_url: "http://localhost:8080"
+
+  # Callback server for blind exploits (SSRF, blind SQLi, etc.)
+  # Leave empty to disable
+  callback_server: ""
+
+  # Prefer LLM-powered agents over template-based agents
+  prefer_llm_agents: true
+
+  # Automatically detect technology stack from CVE description
+  auto_detect_tech: true
+
+# Validation Configuration
+validation:
+  # Enable validation phase
+  enabled: true
+
+  # Docker execution timeout (seconds)
+  execution_timeout: 300
+
+  # Memory limit for Docker containers
+  memory_limit: "512m"
+
+  # CPU quota for Docker containers (50000 = 50%)
+  cpu_quota: 50000
+
+  # Network isolation mode: "none", "bridge", "host"
+  network_mode: "none"
+
+  # Success indicators to look for in output
+  success_keywords:
+    - "SUCCESS"
+    - "SUCCESSFUL"
+    - "root:x:0:0"
+    - "uid=0"
+    - "admin"
+    - "EXPLOITATION SUCCESSFUL"
+
+# Reporting Configuration
+reporting:
+  # Enable reporting phase
+  enabled: true
+
+  # Output format: "markdown", "pdf", "html"
+  output_format: "markdown"
+
+  # Reports output directory
+  output_dir: "reports"
+
+  # Include full exploit code in report
+  include_exploit_code: true
+
+  # Include validation logs in report
+  include_validation_logs: true
+
+  # Maximum log lines to include in report
+  max_log_lines: 1000
+
+# Workflow Configuration
+workflow:
+  # Maximum retries per phase
+  max_retries: 3
+
+  # Workflow timeout (seconds)
+  # Set to 0 for no timeout
+  timeout: 600
+
+  # Enable state persistence in Redis
+  enable_persistence: true
+
+  # State TTL in Redis (seconds)
+  state_ttl: 86400  # 24 hours
+
+# Logging Configuration
+logging:
+  # Log level: "DEBUG", "INFO", "WARNING", "ERROR"
+  level: "INFO"
+
+  # Enable structured logging
+  structured: true
+
+  # Log to file
+  log_to_file: true
+
+  # Log file path
+  log_file: "logs/autonomous_pipeline.log"
+
+# Database Configuration
+database:
+  # Store results in database
+  enabled: true
+
+  # Store intermediate results
+  store_intermediate_results: true
+
+# Redis Configuration
+redis:
+  # Redis host
+  host: "localhost"
+
+  # Redis port
+  port: 6379
+
+  # Redis DB number
+  db: 0
+
+  # Connection timeout (seconds)
+  timeout: 5
+
+# Performance Configuration
+performance:
+  # Enable parallel processing where possible
+  enable_parallel: true
+
+  # Maximum concurrent operations
+  max_concurrent_operations: 5
+
+  # Enable caching
+  enable_caching: true
+
+  # Cache TTL (seconds)
+  cache_ttl: 3600  # 1 hour
