@@ -93,7 +93,7 @@ class AutonomousPipeline:
         try:
             # Initialize Redis
             self.redis_client = RedisClient()
-            await self.redis_client.connect()
+            await self.redis_client.init_async()
             self.logger.info("redis_initialized")
 
             # Initialize message broker
@@ -185,7 +185,7 @@ class AutonomousPipeline:
                 await self.database.disconnect()
 
             if self.redis_client:
-                await self.redis_client.disconnect()
+                await self.redis_client.close_async()
 
             self.logger.info("autonomous_pipeline_shutdown_complete")
 
