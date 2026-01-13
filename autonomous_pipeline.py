@@ -15,6 +15,7 @@ The pipeline runs end-to-end without manual intervention.
 
 import asyncio
 import argparse
+import logging
 import os
 import sys
 from pathlib import Path
@@ -388,7 +389,7 @@ Examples:
     args = parser.parse_args()
 
     # Configure logging
-    log_level = "DEBUG" if args.verbose else "INFO"
+    log_level = logging.DEBUG if args.verbose else logging.INFO
     structlog.configure(
         wrapper_class=structlog.make_filtering_bound_logger(log_level),
     )
