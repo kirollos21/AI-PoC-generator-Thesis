@@ -15,6 +15,7 @@ The pipeline runs end-to-end without manual intervention.
 
 import asyncio
 import argparse
+import os
 import sys
 from pathlib import Path
 from datetime import datetime, timezone
@@ -22,6 +23,7 @@ from datetime import datetime, timezone
 import structlog
 
 from src.orchestration.orchestrator import Orchestrator
+from src.agents.scraper_agent import ScraperAgent
 from src.agents.validator_agent import ValidatorAgent
 from src.agents.reporting_agent import ReportingAgent
 from src.communication.redis_client import RedisClient
@@ -46,6 +48,7 @@ class AutonomousPipeline:
         llm_provider: str = "anthropic",
         skip_validation: bool = False,
         target_url: str = "http://localhost:8080",
+        github_token: str = None,
     ):
         """
         Initialize autonomous pipeline.
@@ -56,17 +59,20 @@ class AutonomousPipeline:
             llm_provider: LLM provider ("anthropic" or "openai")
             skip_validation: Skip validation phase (useful for testing)
             target_url: Default target URL for exploits
+            github_token: GitHub API token for scraping GitHub advisories
         """
         self.enable_vffinder = enable_vffinder
         self.enable_feedback_loop = enable_feedback_loop
         self.llm_provider = llm_provider
         self.skip_validation = skip_validation
         self.target_url = target_url
+        self.github_token = github_token
 
         # Components
         self.redis_client = None
         self.message_broker = None
         self.agent_registry = None
+        self.scraper = None
         self.orchestrator = None
         self.validator = None
         self.reporter = None
@@ -102,6 +108,17 @@ class AutonomousPipeline:
             self.database = Database()
             await self.database.connect()
             self.logger.info("database_initialized")
+
+            # Initialize scraper agent
+            self.scraper = ScraperAgent(
+                agent_id="scraper-autonomous",
+                github_token=self.github_token,
+                database=self.database,
+            )
+            self.scraper.message_broker = self.message_broker
+            self.scraper.agent_registry = self.agent_registry
+            await self.scraper.start()
+            self.logger.info("scraper_initialized")
 
             # Initialize orchestrator
             self.orchestrator = Orchestrator(
@@ -150,6 +167,9 @@ class AutonomousPipeline:
         try:
             if self.orchestrator:
                 await self.orchestrator.stop()
+
+            if self.scraper:
+                await self.scraper.stop()
 
             if self.validator:
                 await self.validator.stop()
@@ -355,6 +375,11 @@ Examples:
     )
 
     parser.add_argument(
+        "--github-token",
+        help="GitHub API token for scraping GitHub Security Advisories (optional)",
+    )
+
+    parser.add_argument(
         "--verbose",
         action="store_true",
         help="Enable verbose logging",
@@ -368,6 +393,9 @@ Examples:
         wrapper_class=structlog.make_filtering_bound_logger(log_level),
     )
 
+    # Get GitHub token from args or environment
+    github_token = args.github_token or os.environ.get("GITHUB_TOKEN")
+
     # Create pipeline
     pipeline = AutonomousPipeline(
         enable_vffinder=not args.no_vffinder,
@@ -375,6 +403,7 @@ Examples:
         llm_provider=args.llm_provider,
         skip_validation=args.skip_validation,
         target_url=args.target,
+        github_token=github_token,
     )
 
     try:

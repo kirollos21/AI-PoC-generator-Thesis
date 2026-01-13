@@ -461,15 +461,14 @@ orchestrator:
 ## Known Limitations
 
 1. **Environment Builder**: Currently limited, left for future enhancement
-2. **Scraping Phase**: Not yet connected to orchestrator (uses stub)
-3. **Async Messaging**: Validation/reporting responses handled asynchronously
-4. **Parallel Processing**: Single CVE at a time (parallel support planned)
+2. **Async Messaging**: Validation/reporting responses handled asynchronously
+3. **Parallel Processing**: Single CVE at a time (parallel support planned)
 
 ## Future Enhancements
 
 ### Planned
 
-- [ ] Connect scraping phase to orchestrator
+- [x] Connect scraping phase to orchestrator (✅ Completed)
 - [ ] Enhanced environment builder
 - [ ] Parallel CVE processing
 - [ ] Web UI for monitoring

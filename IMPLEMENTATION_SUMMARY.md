@@ -458,9 +458,8 @@ Check the 'reports/' directory for the generated security report.
 ## Known Limitations
 
 1. **Environment Builder**: Limited (left as requested), focus is on the holistic pipeline
-2. **Scraping Phase**: Uses existing scraper, not yet integrated with orchestrator message system
-3. **Parallel Processing**: Single CVE at a time (planned for future)
-4. **Async Responses**: Validation/reporting responses handled asynchronously
+2. **Parallel Processing**: Single CVE at a time (planned for future)
+3. **Async Responses**: Validation/reporting responses handled asynchronously
 
 ## Performance
 

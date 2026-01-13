@@ -258,19 +258,24 @@ async def main():
 
 ### Phase 1: CVE Scraping
 
-**Automatic Data Collection**
+**Automatic Data Collection via ScraperAgent**
 
-- Fetches CVE data from NVD
-- Extracts vulnerability details
+The ScraperAgent is fully integrated and automatically:
+- Fetches CVE data from NVD API
+- Scrapes GitHub Security Advisories (if GitHub token provided)
+- Extracts vulnerability details (CVSS, CWE, affected versions)
 - Identifies source code repositories
-- Collects references and metadata
+- Collects vendor references and metadata
+- Stores all data in the database for persistence
 
 **Output:**
-- CVE description
-- CVSS score and severity
-- CWE classification
-- Affected products/versions
-- Source code location (if available)
+- CVE description and detailed information
+- CVSS score, severity rating, and CVSS vector
+- CWE classification and vulnerability type
+- Affected products, vendors, and version ranges
+- Source code location (if available in GitHub advisory)
+- Vendor references and external links
+- GitHub advisory data (security details, patches, workarounds)
 
 ### Phase 2: Vulnerability Analysis
 
