@@ -97,15 +97,11 @@ class Database:
             return
 
         try:
-            # Create async engine
+            # Create async engine (use NullPool for async)
             self._async_engine = create_async_engine(
                 settings.database.async_url,
                 echo=echo,
-                poolclass=QueuePool,
-                pool_size=10,
-                max_overflow=20,
-                pool_pre_ping=True,
-                pool_recycle=3600,
+                poolclass=NullPool,  # NullPool is recommended for async engines
             )
 
             # Create async session factory

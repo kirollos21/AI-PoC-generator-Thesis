@@ -134,12 +134,12 @@ class BaseAgent(ABC):
                 self._handle_incoming_message,
             )
 
-            # Start heartbeat
-            self._heartbeat_task = asyncio.create_task(self._heartbeat_loop())
-
-            # Update status to ready
+            # Update status to ready BEFORE starting heartbeat
             self._status = AgentStatus.READY
             await self.agent_registry.update_status(self.agent_id, AgentStatus.READY)
+
+            # Start heartbeat AFTER status is set to READY
+            self._heartbeat_task = asyncio.create_task(self._heartbeat_loop())
 
             self.logger.info("agent_started")
 

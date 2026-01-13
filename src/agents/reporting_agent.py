@@ -88,16 +88,15 @@ class ReportingAgent(BaseAgent):
     async def start(self) -> None:
         """Start the agent."""
         # Initialize database repository
-        await self.database.connect()
-        async for session in self.database.get_async_session():
+        await self.database.init_async_db()
+        async with self.database.get_async_session() as session:
             self.report_repo = ReportRepository(session)
-            break
 
         await super().start()
 
     async def stop(self) -> None:
         """Stop the agent."""
-        await self.database.disconnect()
+        await self.database.close_async()
         await super().stop()
 
     async def handle_message(self, message: Message) -> Optional[ResponseMessage]:
@@ -156,7 +155,7 @@ class ReportingAgent(BaseAgent):
 
             # Store in database
             if self.report_repo:
-                async for session in self.database.get_async_session():
+                async with self.database.get_async_session() as session:
                     self.report_repo = ReportRepository(session)
 
                     report_data = {
@@ -184,8 +183,6 @@ class ReportingAgent(BaseAgent):
                         "report_stored_in_database",
                         report_id=report.id,
                     )
-
-                    break
 
             self.logger.info(
                 "report_generated",

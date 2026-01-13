@@ -286,6 +286,19 @@ class Orchestrator(BaseAgent):
             await self._store_workflow(state_machine.context)
 
             # Find scraper agents
+            # Debug: List all agents first
+            all_agents = await self.agent_registry.list_agents()
+            self.logger.info(
+                "all_registered_agents",
+                count=len(all_agents),
+                agents=[{
+                    "id": a.agent_id,
+                    "type": a.agent_type,
+                    "status": a.status.value,
+                    "capabilities": [c.action for c in a.capabilities]
+                } for a in all_agents]
+            )
+
             scraper_agents = await self.agent_registry.find_agent_by_capability(
                 ActionType.SCRAPE_CVE.value
             )
@@ -453,9 +466,9 @@ class Orchestrator(BaseAgent):
             if self.vffinder_analyzer and source_code:
                 try:
                     self.logger.info("using_vffinder_analyzer")
-                    vffinder_result = await self.vffinder_analyzer.analyze(
+                    vffinder_result = self.vffinder_analyzer.analyze(
                         cve_id=cve_id,
-                        cve_description=cve_description,
+                        description=cve_description,
                         source_code=source_code,
                     )
 

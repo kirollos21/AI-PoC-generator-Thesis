@@ -18,6 +18,7 @@ import argparse
 import logging
 import os
 import sys
+import time
 from pathlib import Path
 from datetime import datetime, timezone
 
@@ -98,7 +99,7 @@ class AutonomousPipeline:
 
             # Initialize message broker
             self.message_broker = MessageBroker(self.redis_client)
-            await self.message_broker.start()
+            await self.message_broker.initialize()
             self.logger.info("message_broker_initialized")
 
             # Initialize agent registry
@@ -107,7 +108,7 @@ class AutonomousPipeline:
 
             # Initialize database
             self.database = Database()
-            await self.database.connect()
+            await self.database.init_async_db()
             self.logger.info("database_initialized")
 
             # Initialize scraper agent
@@ -155,6 +156,10 @@ class AutonomousPipeline:
             await self.reporter.start()
             self.logger.info("reporter_initialized")
 
+            # Wait for all agents to complete initialization
+            await asyncio.sleep(1)
+            self.logger.info("agents_initialization_complete")
+
             self.logger.info("autonomous_pipeline_ready")
 
         except Exception as e:
@@ -182,7 +187,7 @@ class AutonomousPipeline:
                 await self.message_broker.stop()
 
             if self.database:
-                await self.database.disconnect()
+                await self.database.close_async()
 
             if self.redis_client:
                 await self.redis_client.close_async()
@@ -191,6 +196,56 @@ class AutonomousPipeline:
 
         except Exception as e:
             self.logger.error("shutdown_error", error=str(e))
+
+    async def _wait_for_agents_ready(self, max_wait: int = 5) -> None:
+        """
+        Wait for all agents to reach READY status.
+
+        Args:
+            max_wait: Maximum time to wait in seconds
+        """
+        from src.communication.agent_registry import AgentStatus
+
+        start_time = time.time()
+        expected_agents = []
+
+        if self.scraper:
+            expected_agents.append(self.scraper.agent_id)
+        if self.orchestrator:
+            expected_agents.append(self.orchestrator.agent_id)
+        if self.validator:
+            expected_agents.append(self.validator.agent_id)
+        if self.reporter:
+            expected_agents.append(self.reporter.agent_id)
+
+        self.logger.info(
+            "waiting_for_agents_ready",
+            expected_agents=expected_agents,
+        )
+
+        while (time.time() - start_time) < max_wait:
+            all_ready = True
+
+            for agent_id in expected_agents:
+                agent_info = await self.agent_registry.get_agent(agent_id)
+                if not agent_info or agent_info.status not in [AgentStatus.READY, AgentStatus.IDLE]:
+                    all_ready = False
+                    break
+
+            if all_ready:
+                self.logger.info(
+                    "all_agents_ready",
+                    elapsed=round(time.time() - start_time, 2),
+                )
+                return
+
+            await asyncio.sleep(0.1)
+
+        self.logger.warning(
+            "agents_ready_timeout",
+            elapsed=max_wait,
+            expected_agents=expected_agents,
+        )
 
     async def run(self, cve_id: str, timeout: int = 600) -> dict:
         """

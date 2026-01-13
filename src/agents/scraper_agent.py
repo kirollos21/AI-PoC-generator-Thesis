@@ -125,12 +125,11 @@ class ScraperAgent(BaseAgent):
         await self.reference_scraper.init()
 
         # Initialize database repositories
-        await self.database.connect()
-        async for session in self.database.get_async_session():
+        await self.database.init_async_db()
+        async with self.database.get_async_session() as session:
             self.vuln_repo = VulnerabilityRepository(session)
             self.code_repo = SourceCodeRepository(session)
             self.audit_repo = AuditLogRepository(session)
-            break
 
         self.logger.info("scrapers_initialized")
 
@@ -150,7 +149,7 @@ class ScraperAgent(BaseAgent):
             await self.reference_scraper.close()
 
         # Close database
-        await self.database.disconnect()
+        await self.database.close_async()
 
         self.logger.info("scrapers_closed")
 
@@ -218,7 +217,7 @@ class ScraperAgent(BaseAgent):
 
             # Store in database
             if self.vuln_repo:
-                async for session in self.database.get_async_session():
+                async with self.database.get_async_session() as session:
                     self.vuln_repo = VulnerabilityRepository(session)
                     self.audit_repo = AuditLogRepository(session)
 
@@ -253,7 +252,6 @@ class ScraperAgent(BaseAgent):
                         has_github_data=github_data is not None,
                     )
 
-                    break
 
             return message.create_response(
                 self.agent_id,
@@ -270,7 +268,7 @@ class ScraperAgent(BaseAgent):
 
             # Log failure
             if self.audit_repo:
-                async for session in self.database.get_async_session():
+                async with self.database.get_async_session() as session:
                     self.audit_repo = AuditLogRepository(session)
                     await self.audit_repo.log_event(
                         event_type="cve_scrape_failed",
@@ -281,7 +279,6 @@ class ScraperAgent(BaseAgent):
                         error_message=str(e),
                     )
                     await session.commit()
-                    break
 
             return message.create_response(
                 self.agent_id,
@@ -307,14 +304,13 @@ class ScraperAgent(BaseAgent):
             if github_data:
                 # Update vulnerability in database
                 if self.vuln_repo:
-                    async for session in self.database.get_async_session():
+                    async with self.database.get_async_session() as session:
                         self.vuln_repo = VulnerabilityRepository(session)
                         await self.vuln_repo.update(
                             cve_id,
                             {"github_advisory_data": github_data}
                         )
                         await session.commit()
-                        break
 
                 self.logger.info("github_data_scraped", cve_id=cve_id)
 

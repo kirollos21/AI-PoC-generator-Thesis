@@ -40,17 +40,22 @@ class RedisClient:
             return
 
         try:
-            self._sync_client = Redis(
-                host=settings.redis.host,
-                port=settings.redis.port,
-                password=settings.redis.password,
-                db=settings.redis.db,
-                decode_responses=True,
-                socket_timeout=5,
-                socket_connect_timeout=5,
-                socket_keepalive=True,
-                health_check_interval=30,
-            )
+            redis_config = {
+                "host": settings.redis.host,
+                "port": settings.redis.port,
+                "db": settings.redis.db,
+                "decode_responses": True,
+                "socket_timeout": 5,
+                "socket_connect_timeout": 5,
+                "socket_keepalive": True,
+                "health_check_interval": 30,
+            }
+
+            # Only add password if it's configured
+            if settings.redis.password:
+                redis_config["password"] = settings.redis.password
+
+            self._sync_client = Redis(**redis_config)
 
             # Test connection
             self._sync_client.ping()

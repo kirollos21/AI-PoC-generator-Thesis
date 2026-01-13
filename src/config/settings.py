@@ -41,13 +41,15 @@ class RedisSettings(BaseSettings):
 
     host: str = Field(default="localhost", description="Redis host")
     port: int = Field(default=6379, description="Redis port")
-    password: str = Field(default="pocgen_redis_password", description="Redis password")
+    password: Optional[str] = Field(default=None, description="Redis password")
     db: int = Field(default=0, description="Redis database number")
 
     @property
     def url(self) -> str:
         """Get Redis URL."""
-        return f"redis://:{self.password}@{self.host}:{self.port}/{self.db}"
+        if self.password:
+            return f"redis://:{self.password}@{self.host}:{self.port}/{self.db}"
+        return f"redis://{self.host}:{self.port}/{self.db}"
 
 
 class LLMSettings(BaseSettings):

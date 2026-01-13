@@ -71,7 +71,7 @@ class MessageBroker:
     async def initialize(self) -> None:
         """Initialize the message broker and create consumer groups."""
         try:
-            await self.redis_client.connect_async()
+            await self.redis_client.init_async()
 
             # Create consumer groups for each stream
             streams = [
@@ -218,8 +218,11 @@ class MessageBroker:
         msg_id_str = message_id.decode() if isinstance(message_id, bytes) else message_id
 
         try:
-            # Deserialize message
-            data = json.loads(message_data[b"data"].decode())
+            # Deserialize message (handle both bytes and string keys)
+            message_content = message_data.get(b"data") or message_data.get("data")
+            if isinstance(message_content, bytes):
+                message_content = message_content.decode()
+            data = json.loads(message_content)
             message = Message.from_dict(data)
 
             self.logger.debug(
@@ -250,8 +253,10 @@ class MessageBroker:
             )
 
             # Move to dead letter queue if max retries exceeded
-            retry_count = message_data.get(b"retry_count", b"0")
-            retry_count = int(retry_count.decode() if isinstance(retry_count, bytes) else retry_count)
+            retry_count = message_data.get(b"retry_count") or message_data.get("retry_count", "0")
+            if isinstance(retry_count, bytes):
+                retry_count = retry_count.decode()
+            retry_count = int(retry_count)
 
             if retry_count >= 3:
                 await self._move_to_dlq(stream, msg_id_str, message_data, str(e))

@@ -104,10 +104,9 @@ class ValidatorAgent(BaseAgent):
             raise ValidationException(f"Failed to initialize Docker: {e}")
 
         # Initialize database repository
-        await self.database.connect()
-        async for session in self.database.get_async_session():
+        await self.database.init_async_db()
+        async with self.database.get_async_session() as session:
             self.exploit_repo = ExploitAttemptRepository(session)
-            break
 
         await super().start()
 
@@ -128,7 +127,7 @@ class ValidatorAgent(BaseAgent):
         if self.docker_client:
             self.docker_client.close()
 
-        await self.database.disconnect()
+        await self.database.close_async()
         await super().stop()
 
     async def handle_message(self, message: Message) -> Optional[ResponseMessage]:
@@ -262,7 +261,7 @@ class ValidatorAgent(BaseAgent):
 
             # Store attempt in database
             if self.exploit_repo:
-                async for session in self.database.get_async_session():
+                async with self.database.get_async_session() as session:
                     self.exploit_repo = ExploitAttemptRepository(session)
 
                     attempt_data = {
@@ -282,7 +281,6 @@ class ValidatorAgent(BaseAgent):
 
                     await self.exploit_repo.create(attempt_data)
                     await session.commit()
-                    break
 
             # Cleanup container
             try:
