@@ -15,6 +15,7 @@ from src.communication.agent_registry import AgentCapability
 from src.communication.protocol import (
     ActionType,
     Message,
+    RequestMessage,
     ResponseMessage,
 )
 from src.data_ingestion.scrapers.nvd_scraper import NVDScraper
@@ -47,6 +48,8 @@ class ScraperAgent(BaseAgent):
         agent_id: str = "scraper-1",
         github_token: Optional[str] = None,
         database: Optional[Database] = None,
+        redis_client: Optional[Any] = None,
+        agent_registry: Optional[Any] = None,
     ):
         """
         Initialize scraper agent.
@@ -55,10 +58,14 @@ class ScraperAgent(BaseAgent):
             agent_id: Unique agent identifier
             github_token: GitHub API token
             database: Database instance
+            redis_client: Shared Redis client instance
+            agent_registry: Shared agent registry instance
         """
         super().__init__(
             agent_id=agent_id,
             agent_type="scraper",
+            redis_client=redis_client,
+            agent_registry=agent_registry,
         )
 
         self.github_token = github_token
@@ -156,7 +163,7 @@ class ScraperAgent(BaseAgent):
         # Stop base agent
         await super().stop()
 
-    async def handle_message(self, message: Message) -> Optional[ResponseMessage]:
+    async def handle_message(self, message: RequestMessage) -> Optional[ResponseMessage]:
         """Handle incoming scraping requests."""
         try:
             if message.action == ActionType.SCRAPE_CVE:
@@ -188,7 +195,7 @@ class ScraperAgent(BaseAgent):
                 error={"message": str(e), "type": type(e).__name__},
             )
 
-    async def _handle_scrape_cve(self, message: Message) -> ResponseMessage:
+    async def _handle_scrape_cve(self, message: RequestMessage) -> ResponseMessage:
         """Handle CVE scraping request."""
         cve_id = message.payload.get("cve_id")
         workflow_id = message.payload.get("workflow_id")
@@ -253,14 +260,17 @@ class ScraperAgent(BaseAgent):
                     )
 
 
+            # Flatten vulnerability_data to top level for orchestrator compatibility
+            response_payload = {
+                "cve_id": cve_id,
+                "workflow_id": workflow_id,
+                "has_github_data": github_data is not None,
+                **vulnerability_data,  # Merge vulnerability_data fields to top level
+            }
+
             return message.create_response(
                 self.agent_id,
-                {
-                    "cve_id": cve_id,
-                    "workflow_id": workflow_id,
-                    "vulnerability_data": vulnerability_data,
-                    "has_github_data": github_data is not None,
-                },
+                response_payload,
             )
 
         except Exception as e:
@@ -286,7 +296,7 @@ class ScraperAgent(BaseAgent):
                 error={"message": str(e), "type": type(e).__name__},
             )
 
-    async def _handle_scrape_github(self, message: Message) -> ResponseMessage:
+    async def _handle_scrape_github(self, message: RequestMessage) -> ResponseMessage:
         """Handle GitHub advisory scraping."""
         cve_id = message.payload.get("cve_id")
 
@@ -331,7 +341,7 @@ class ScraperAgent(BaseAgent):
                 error={"message": str(e), "type": type(e).__name__},
             )
 
-    async def _handle_scrape_references(self, message: Message) -> ResponseMessage:
+    async def _handle_scrape_references(self, message: RequestMessage) -> ResponseMessage:
         """Handle reference URL scraping."""
         urls = message.payload.get("urls", [])
         cve_id = message.payload.get("cve_id")

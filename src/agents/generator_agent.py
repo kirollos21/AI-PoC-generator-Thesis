@@ -377,16 +377,22 @@ class GeneratorAgent(BaseAgent):
     def __init__(
         self,
         agent_id: str = "generator-1",
+        redis_client: Optional[Any] = None,
+        agent_registry: Optional[Any] = None,
     ):
         """
         Initialize generator agent.
 
         Args:
             agent_id: Unique agent identifier
+            redis_client: Redis client instance
+            agent_registry: Agent registry instance
         """
         super().__init__(
             agent_id=agent_id,
             agent_type="generator",
+            redis_client=redis_client,
+            agent_registry=agent_registry,
         )
 
         self.settings = settings
@@ -431,15 +437,15 @@ class GeneratorAgent(BaseAgent):
                 self.llm_client = ChatOpenAI(
                     model=self.settings.llm.openai_model,
                     temperature=0.7,  # Higher temp for creativity
-                    max_tokens=self.settings.llm.max_tokens,
+                    max_tokens=4096,  # Default max tokens
                     api_key=self.settings.llm.openai_api_key,
                 )
             elif self.settings.llm.primary_provider == "anthropic":
                 from langchain_anthropic import ChatAnthropic
                 self.llm_client = ChatAnthropic(
                     model=self.settings.llm.anthropic_model,
-                    temperature=0.7,
-                    max_tokens=self.settings.llm.max_tokens,
+                    temperature=0.7,  # Higher temp for creativity
+                    max_tokens=4096,  # Default max tokens
                     api_key=self.settings.llm.anthropic_api_key,
                 )
 
@@ -755,7 +761,7 @@ class GeneratorAgent(BaseAgent):
         if not self.llm_client:
             raise GenerationException("LLM not available for complex exploit generation")
 
-        from langchain.prompts import ChatPromptTemplate
+        from langchain_core.prompts import ChatPromptTemplate
 
         prompt = ChatPromptTemplate.from_messages([
             ("system", """You are an expert exploit developer creating proof-of-concept exploits.
@@ -822,7 +828,7 @@ Provide the exploit in the language best suited for this vulnerability (Python, 
                 "notes": "Refinement requires LLM (not available)",
             }
 
-        from langchain.prompts import ChatPromptTemplate
+        from langchain_core.prompts import ChatPromptTemplate
 
         prompt = ChatPromptTemplate.from_messages([
             ("system", """You are an exploit developer refining exploit code based on testing feedback."""),

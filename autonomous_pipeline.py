@@ -26,6 +26,8 @@ import structlog
 
 from src.orchestration.orchestrator import Orchestrator
 from src.agents.scraper_agent import ScraperAgent
+from src.agents.analyzer_agent import AnalyzerAgent
+from src.agents.generator_agent import GeneratorAgent
 from src.agents.validator_agent import ValidatorAgent
 from src.agents.reporting_agent import ReportingAgent
 from src.communication.redis_client import RedisClient
@@ -75,6 +77,8 @@ class AutonomousPipeline:
         self.message_broker = None
         self.agent_registry = None
         self.scraper = None
+        self.analyzer = None
+        self.generator = None
         self.orchestrator = None
         self.validator = None
         self.reporter = None
@@ -111,27 +115,44 @@ class AutonomousPipeline:
             await self.database.init_async_db()
             self.logger.info("database_initialized")
 
-            # Initialize scraper agent
+            # Initialize scraper agent (will create its own MessageBroker with unique consumer name)
             self.scraper = ScraperAgent(
                 agent_id="scraper-autonomous",
                 github_token=self.github_token,
                 database=self.database,
+                redis_client=self.redis_client,
+                agent_registry=self.agent_registry,
             )
-            self.scraper.message_broker = self.message_broker
-            self.scraper.agent_registry = self.agent_registry
             await self.scraper.start()
             self.logger.info("scraper_initialized")
 
-            # Initialize orchestrator
+            # Initialize analyzer agent
+            self.analyzer = AnalyzerAgent(
+                agent_id="analyzer-autonomous",
+                redis_client=self.redis_client,
+                agent_registry=self.agent_registry,
+            )
+            await self.analyzer.start()
+            self.logger.info("analyzer_initialized")
+
+            # Initialize generator agent
+            self.generator = GeneratorAgent(
+                agent_id="generator-autonomous",
+                redis_client=self.redis_client,
+                agent_registry=self.agent_registry,
+            )
+            await self.generator.start()
+            self.logger.info("generator_initialized")
+
+            # Initialize orchestrator (will create its own MessageBroker with unique consumer name)
             self.orchestrator = Orchestrator(
                 agent_id="orchestrator-autonomous",
                 redis_client=self.redis_client,
+                agent_registry=self.agent_registry,
                 enable_vffinder=self.enable_vffinder,
                 enable_feedback_loop=self.enable_feedback_loop,
                 llm_provider=self.llm_provider,
             )
-            self.orchestrator.message_broker = self.message_broker
-            self.orchestrator.agent_registry = self.agent_registry
             await self.orchestrator.start()
             self.logger.info("orchestrator_initialized")
 
@@ -140,9 +161,9 @@ class AutonomousPipeline:
                 self.validator = ValidatorAgent(
                     agent_id="validator-autonomous",
                     database=self.database,
+                    redis_client=self.redis_client,
+                    agent_registry=self.agent_registry,
                 )
-                self.validator.message_broker = self.message_broker
-                self.validator.agent_registry = self.agent_registry
                 await self.validator.start()
                 self.logger.info("validator_initialized")
 
@@ -150,9 +171,9 @@ class AutonomousPipeline:
             self.reporter = ReportingAgent(
                 agent_id="reporter-autonomous",
                 database=self.database,
+                redis_client=self.redis_client,
+                agent_registry=self.agent_registry,
             )
-            self.reporter.message_broker = self.message_broker
-            self.reporter.agent_registry = self.agent_registry
             await self.reporter.start()
             self.logger.info("reporter_initialized")
 
@@ -176,6 +197,12 @@ class AutonomousPipeline:
 
             if self.scraper:
                 await self.scraper.stop()
+
+            if self.analyzer:
+                await self.analyzer.stop()
+
+            if self.generator:
+                await self.generator.stop()
 
             if self.validator:
                 await self.validator.stop()
@@ -211,6 +238,10 @@ class AutonomousPipeline:
 
         if self.scraper:
             expected_agents.append(self.scraper.agent_id)
+        if self.analyzer:
+            expected_agents.append(self.analyzer.agent_id)
+        if self.generator:
+            expected_agents.append(self.generator.agent_id)
         if self.orchestrator:
             expected_agents.append(self.orchestrator.agent_id)
         if self.validator:

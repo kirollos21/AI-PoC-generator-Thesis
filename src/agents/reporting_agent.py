@@ -17,6 +17,7 @@ from src.communication.agent_registry import AgentCapability
 from src.communication.protocol import (
     ActionType,
     Message,
+    RequestMessage,
     ResponseMessage,
 )
 from src.config.settings import settings
@@ -43,6 +44,8 @@ class ReportingAgent(BaseAgent):
         self,
         agent_id: str = "reporter-1",
         database: Optional[Database] = None,
+        redis_client: Optional[Any] = None,
+        agent_registry: Optional[Any] = None,
     ):
         """
         Initialize reporting agent.
@@ -50,10 +53,14 @@ class ReportingAgent(BaseAgent):
         Args:
             agent_id: Unique agent identifier
             database: Database instance
+            redis_client: Shared Redis client instance
+            agent_registry: Shared agent registry instance
         """
         super().__init__(
             agent_id=agent_id,
             agent_type="reporter",
+            redis_client=redis_client,
+            agent_registry=agent_registry,
         )
 
         self.settings = settings
@@ -99,7 +106,7 @@ class ReportingAgent(BaseAgent):
         await self.database.close_async()
         await super().stop()
 
-    async def handle_message(self, message: Message) -> Optional[ResponseMessage]:
+    async def handle_message(self, message: RequestMessage) -> Optional[ResponseMessage]:
         """Handle incoming reporting requests."""
         try:
             if message.action == ActionType.GENERATE_REPORT:
@@ -124,7 +131,7 @@ class ReportingAgent(BaseAgent):
                 error={"message": str(e), "type": type(e).__name__},
             )
 
-    async def _handle_generate_report(self, message: Message) -> ResponseMessage:
+    async def _handle_generate_report(self, message: RequestMessage) -> ResponseMessage:
         """Handle report generation request."""
         cve_id = message.payload.get("cve_id")
         workflow_data = message.payload.get("workflow_data")

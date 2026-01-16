@@ -15,7 +15,12 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 class DatabaseSettings(BaseSettings):
     """Database configuration."""
 
-    model_config = SettingsConfigDict(env_prefix="POSTGRES_")
+    model_config = SettingsConfigDict(
+        env_prefix="POSTGRES_",
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
 
     user: str = Field(default="pocgen", description="PostgreSQL username")
     password: str = Field(default="pocgen_dev_password", description="PostgreSQL password")
@@ -37,7 +42,12 @@ class DatabaseSettings(BaseSettings):
 class RedisSettings(BaseSettings):
     """Redis configuration."""
 
-    model_config = SettingsConfigDict(env_prefix="REDIS_")
+    model_config = SettingsConfigDict(
+        env_prefix="REDIS_",
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
 
     host: str = Field(default="localhost", description="Redis host")
     port: int = Field(default=6379, description="Redis port")
@@ -55,7 +65,12 @@ class RedisSettings(BaseSettings):
 class LLMSettings(BaseSettings):
     """LLM provider configuration."""
 
-    model_config = SettingsConfigDict(env_prefix="LLM_")
+    model_config = SettingsConfigDict(
+        env_prefix="LLM_",
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
 
     # OpenAI
     openai_api_key: Optional[str] = Field(default=None, description="OpenAI API key")
@@ -70,7 +85,7 @@ class LLMSettings(BaseSettings):
     anthropic_max_tokens: int = Field(default=4096, description="Anthropic max tokens")
 
     # Provider selection
-    primary_provider: str = Field(default="openai", description="Primary LLM provider")
+    primary_provider: str = Field(default="anthropic", description="Primary LLM provider")
     fallback_provider: str = Field(default="anthropic", description="Fallback LLM provider")
 
     # Rate limiting
@@ -91,7 +106,12 @@ class LLMSettings(BaseSettings):
 class DockerSettings(BaseSettings):
     """Docker configuration."""
 
-    model_config = SettingsConfigDict(env_prefix="DOCKER_")
+    model_config = SettingsConfigDict(
+        env_prefix="DOCKER_",
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
 
     # Connection
     base_url: str = Field(default="unix://var/run/docker.sock", description="Docker daemon URL")
@@ -115,7 +135,12 @@ class DockerSettings(BaseSettings):
 class ScraperSettings(BaseSettings):
     """Web scraper configuration."""
 
-    model_config = SettingsConfigDict(env_prefix="SCRAPER_")
+    model_config = SettingsConfigDict(
+        env_prefix="SCRAPER_",
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
 
     # API keys
     nvd_api_key: Optional[str] = Field(default=None, description="NVD API key")
@@ -143,7 +168,12 @@ class ScraperSettings(BaseSettings):
 class AgentSettings(BaseSettings):
     """Agent configuration."""
 
-    model_config = SettingsConfigDict(env_prefix="AGENT_")
+    model_config = SettingsConfigDict(
+        env_prefix="AGENT_",
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
 
     # Refinement
     max_refinement_iterations: int = Field(default=3, description="Max exploit refinement iterations")
@@ -160,7 +190,12 @@ class AgentSettings(BaseSettings):
 class LoggingSettings(BaseSettings):
     """Logging configuration."""
 
-    model_config = SettingsConfigDict(env_prefix="LOG_")
+    model_config = SettingsConfigDict(
+        env_prefix="LOG_",
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
 
     level: str = Field(default="INFO", description="Log level")
     format: str = Field(default="json", description="Log format (json or console)")
@@ -182,7 +217,7 @@ class Settings(BaseSettings):
     """Main application settings."""
 
     model_config = SettingsConfigDict(
-        env_file=".env",
+        env_file=str(Path(__file__).parent.parent.parent / ".env"),  # Absolute path to .env
         env_file_encoding="utf-8",
         case_sensitive=False,
         extra="ignore",

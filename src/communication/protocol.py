@@ -12,6 +12,19 @@ from typing import Any, Optional
 from pydantic import BaseModel, Field, field_validator
 
 
+def _serialize_for_json(obj: Any) -> Any:
+    """Recursively serialize objects for JSON."""
+    if isinstance(obj, datetime):
+        return obj.isoformat()
+    elif isinstance(obj, dict):
+        return {k: _serialize_for_json(v) for k, v in obj.items()}
+    elif isinstance(obj, (list, tuple)):
+        return [_serialize_for_json(item) for item in obj]
+    elif isinstance(obj, Enum):
+        return obj.value
+    return obj
+
+
 class MessageType(str, Enum):
     """Message type enumeration."""
 
@@ -138,6 +151,11 @@ class Message(BaseModel):
         if self.event_type:
             data["event_type"] = self.event_type.value
         data["metadata"]["priority"] = self.metadata.priority.value
+        # Serialize payload and error fields recursively
+        if data.get("payload"):
+            data["payload"] = _serialize_for_json(data["payload"])
+        if data.get("error"):
+            data["error"] = _serialize_for_json(data["error"])
         return data
 
     @classmethod
@@ -153,6 +171,17 @@ class Message(BaseModel):
             data["event_type"] = EventType(data["event_type"])
         if "priority" in data.get("metadata", {}):
             data["metadata"]["priority"] = Priority(data["metadata"]["priority"])
+
+        # Instantiate the correct subclass based on message_type
+        if cls == Message:
+            message_type = data.get("message_type")
+            if message_type == MessageType.REQUEST:
+                return RequestMessage(**data)
+            elif message_type == MessageType.RESPONSE:
+                return ResponseMessage(**data)
+            elif message_type == MessageType.EVENT:
+                return EventMessage(**data)
+
         return cls(**data)
 
 

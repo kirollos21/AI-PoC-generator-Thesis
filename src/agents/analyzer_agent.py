@@ -62,16 +62,22 @@ class AnalyzerAgent(BaseAgent):
     def __init__(
         self,
         agent_id: str = "analyzer-1",
+        redis_client: Optional[Any] = None,
+        agent_registry: Optional[Any] = None,
     ):
         """
         Initialize analyzer agent.
 
         Args:
             agent_id: Unique agent identifier
+            redis_client: Redis client instance
+            agent_registry: Agent registry instance
         """
         super().__init__(
             agent_id=agent_id,
             agent_type="analyzer",
+            redis_client=redis_client,
+            agent_registry=agent_registry,
         )
 
         self.settings = settings
@@ -117,35 +123,53 @@ class AnalyzerAgent(BaseAgent):
 
     async def start(self) -> None:
         """Start the agent and initialize LLM client."""
-        # Initialize LLM client
+        # Initialize LLM client (optional - can work without it using fallback analysis)
         try:
             if self.settings.llm.primary_provider == "openai":
-                from langchain_openai import ChatOpenAI
-                self.llm_client = ChatOpenAI(
-                    model=self.settings.llm.openai_model,
-                    temperature=self.settings.llm.temperature,
-                    max_tokens=self.settings.llm.max_tokens,
-                    api_key=self.settings.llm.openai_api_key,
-                )
+                try:
+                    from langchain_openai import ChatOpenAI
+                    self.llm_client = ChatOpenAI(
+                        model=self.settings.llm.openai_model,
+                        temperature=0.3,  # Default temperature for analysis
+                        max_tokens=4096,  # Default max tokens
+                        api_key=self.settings.llm.openai_api_key,
+                    )
+                except ImportError:
+                    self.logger.warning("langchain_openai_not_installed",
+                                       message="Install with: pip install langchain-openai")
+                    self.llm_client = None
             elif self.settings.llm.primary_provider == "anthropic":
-                from langchain_anthropic import ChatAnthropic
-                self.llm_client = ChatAnthropic(
-                    model=self.settings.llm.anthropic_model,
-                    temperature=self.settings.llm.temperature,
-                    max_tokens=self.settings.llm.max_tokens,
-                    api_key=self.settings.llm.anthropic_api_key,
+                try:
+                    from langchain_anthropic import ChatAnthropic
+                    self.llm_client = ChatAnthropic(
+                        model=self.settings.llm.anthropic_model,
+                        temperature=0.3,  # Default temperature for analysis
+                        max_tokens=4096,  # Default max tokens
+                        api_key=self.settings.llm.anthropic_api_key,
+                    )
+                except ImportError:
+                    self.logger.warning("langchain_anthropic_not_installed",
+                                       message="Install with: pip install langchain-anthropic")
+                    self.llm_client = None
+            else:
+                self.logger.warning("unsupported_llm_provider",
+                                   provider=self.settings.llm.primary_provider)
+                self.llm_client = None
+
+            if self.llm_client:
+                self.logger.info(
+                    "llm_client_initialized",
+                    provider=self.settings.llm.primary_provider,
                 )
             else:
-                raise AnalysisException(f"Unsupported LLM provider: {self.settings.llm.primary_provider}")
-
-            self.logger.info(
-                "llm_client_initialized",
-                provider=self.settings.llm.primary_provider,
-            )
+                self.logger.warning(
+                    "llm_client_not_available",
+                    message="Agent will use fallback analysis without LLM",
+                )
 
         except Exception as e:
-            self.logger.error("llm_initialization_failed", error=str(e))
-            raise AnalysisException(f"Failed to initialize LLM client: {e}")
+            self.logger.warning("llm_initialization_failed", error=str(e))
+            self.llm_client = None
 
         # Start base agent
         await super().start()
@@ -307,8 +331,21 @@ class AnalyzerAgent(BaseAgent):
 
     async def _analyze_with_llm(self, cve_data: dict) -> AnalysisResult:
         """Analyze vulnerability using LLM."""
-        from langchain.prompts import ChatPromptTemplate
-        from langchain.output_parsers import PydanticOutputParser
+        # Check if LLM client is available
+        if not self.llm_client:
+            self.logger.warning("llm_client_not_available", message="Using fallback analysis")
+            return AnalysisResult(
+                vulnerability_type=cve_data.get("vulnerability_type", "unknown"),
+                severity_assessment=cve_data.get("severity", "unknown"),
+                attack_vectors=[],
+                exploitable_functions=[],
+                input_validation_gaps=[],
+                exploit_strategy="Requires manual analysis - LLM not available",
+                confidence_score=0.3,
+            )
+
+        from langchain_core.prompts import ChatPromptTemplate
+        from langchain_core.output_parsers import PydanticOutputParser
 
         parser = PydanticOutputParser(pydantic_object=AnalysisResult)
 
@@ -369,7 +406,7 @@ Provide a comprehensive analysis including:
         cve_id: Optional[str] = None,
     ) -> dict:
         """Analyze source code using LLM."""
-        from langchain.prompts import ChatPromptTemplate
+        from langchain_core.prompts import ChatPromptTemplate
 
         prompt = ChatPromptTemplate.from_messages([
             ("system", """You are an expert code security auditor.
@@ -423,7 +460,7 @@ Respond in JSON format."""),
         source_code: Optional[str] = None,
     ) -> dict:
         """Identify attack surface using LLM."""
-        from langchain.prompts import ChatPromptTemplate
+        from langchain_core.prompts import ChatPromptTemplate
 
         prompt = ChatPromptTemplate.from_messages([
             ("system", """You are a penetration tester identifying attack surfaces.

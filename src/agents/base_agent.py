@@ -22,6 +22,7 @@ from src.communication.protocol import (
     EventType,
     Message,
     MessageType,
+    RequestMessage,
     ResponseMessage,
     create_event,
     create_response,
@@ -49,6 +50,7 @@ class BaseAgent(ABC):
         agent_type: str,
         message_broker: Optional[MessageBroker] = None,
         agent_registry: Optional[AgentRegistry] = None,
+        redis_client: Optional["RedisClient"] = None,  # type: ignore
     ):
         """
         Initialize base agent.
@@ -58,10 +60,16 @@ class BaseAgent(ABC):
             agent_type: Type of agent
             message_broker: Message broker instance
             agent_registry: Agent registry instance
+            redis_client: Shared Redis client instance
         """
         self.agent_id = agent_id
         self.agent_type = agent_type
-        self.message_broker = message_broker or MessageBroker()
+        # Use agent_id as both consumer name AND consumer group so each agent gets its own messages
+        self.message_broker = message_broker or MessageBroker(
+            redis_client=redis_client,
+            consumer_name=agent_id,
+            consumer_group=agent_id,  # Each agent has its own consumer group
+        )
         self.agent_registry = agent_registry or AgentRegistry()
 
         self._running = False
@@ -85,17 +93,29 @@ class BaseAgent(ABC):
         pass
 
     @abstractmethod
-    async def handle_message(self, message: Message) -> Optional[ResponseMessage]:
+    async def handle_message(self, message: RequestMessage) -> Optional[ResponseMessage]:
         """
         Handle incoming message.
 
         Args:
-            message: Incoming message
+            message: Incoming request message
 
         Returns:
             Response message or None
         """
         pass
+
+    def get_subscribed_streams(self) -> list[str]:
+        """
+        Return list of streams this agent should subscribe to.
+
+        Override this method to subscribe to additional streams.
+        Default is to only subscribe to REQUESTS stream.
+
+        Returns:
+            List of stream names
+        """
+        return [StreamNames.REQUESTS]
 
     async def start(self) -> None:
         """Start the agent."""
@@ -127,12 +147,20 @@ class BaseAgent(ABC):
                 {"agent_id": self.agent_id, "agent_type": self.agent_type},
             )
 
-            # Start message handling
+            # Start message handling - subscribe to all configured streams
             self._running = True
-            self._message_task = await self.message_broker.subscribe_to_stream(
-                StreamNames.REQUESTS,
-                self._handle_incoming_message,
-            )
+            streams_to_subscribe = self.get_subscribed_streams()
+
+            for stream in streams_to_subscribe:
+                task = await self.message_broker.subscribe_to_stream(
+                    stream,
+                    self._handle_incoming_message,
+                )
+                # Store the first task as _message_task for backward compatibility
+                if self._message_task is None:
+                    self._message_task = task
+
+            self.logger.info("subscribed_to_streams", streams=streams_to_subscribe)
 
             # Update status to ready BEFORE starting heartbeat
             self._status = AgentStatus.READY
@@ -198,19 +226,22 @@ class BaseAgent(ABC):
                 "message_received",
                 message_id=message.message_id,
                 sender=message.sender,
+                message_type=message.message_type.value,
                 action=message.action.value if message.action else None,
             )
 
-            # Update status to busy
+            # Update status to busy for request processing
             old_status = self._status
-            self._status = AgentStatus.BUSY
-            await self.agent_registry.update_status(self.agent_id, AgentStatus.BUSY)
+            if message.message_type == MessageType.REQUEST:
+                self._status = AgentStatus.BUSY
+                await self.agent_registry.update_status(self.agent_id, AgentStatus.BUSY)
 
-            # Handle message
+            # Handle message through the agent's handle_message method
+            # which should handle all message types (request, response, event)
             response = await self.handle_message(message)
 
-            # Send response if provided
-            if response:
+            # Send response if provided (only for requests)
+            if response and message.message_type == MessageType.REQUEST:
                 await self.message_broker.send_message(response)
                 self.logger.debug(
                     "response_sent",
@@ -219,8 +250,9 @@ class BaseAgent(ABC):
                 )
 
             # Restore status
-            self._status = old_status
-            await self.agent_registry.update_status(self.agent_id, old_status)
+            if message.message_type == MessageType.REQUEST:
+                self._status = old_status
+                await self.agent_registry.update_status(self.agent_id, old_status)
 
         except Exception as e:
             self.logger.error(
@@ -229,17 +261,18 @@ class BaseAgent(ABC):
                 message_id=message.message_id,
             )
 
-            # Send error response
-            error_response = create_response(
-                message,
-                self.agent_id,
-                {},
-                error={
-                    "message": str(e),
-                    "type": type(e).__name__,
-                },
-            )
-            await self.message_broker.send_message(error_response)
+            # Only send error response for requests
+            if message.message_type == MessageType.REQUEST:
+                error_response = create_response(
+                    message,
+                    self.agent_id,
+                    {},
+                    error={
+                        "message": str(e),
+                        "type": type(e).__name__,
+                    },
+                )
+                await self.message_broker.send_message(error_response)
 
             # Send error event
             await self._send_event(

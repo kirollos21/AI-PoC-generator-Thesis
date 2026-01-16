@@ -18,6 +18,7 @@ from src.communication.agent_registry import AgentCapability
 from src.communication.protocol import (
     ActionType,
     Message,
+    RequestMessage,
     ResponseMessage,
 )
 from src.config.settings import settings
@@ -40,6 +41,8 @@ class ValidatorAgent(BaseAgent):
         self,
         agent_id: str = "validator-1",
         database: Optional[Database] = None,
+        redis_client: Optional[Any] = None,
+        agent_registry: Optional[Any] = None,
     ):
         """
         Initialize validator agent.
@@ -47,10 +50,14 @@ class ValidatorAgent(BaseAgent):
         Args:
             agent_id: Unique agent identifier
             database: Database instance
+            redis_client: Shared Redis client instance
+            agent_registry: Shared agent registry instance
         """
         super().__init__(
             agent_id=agent_id,
             agent_type="validator",
+            redis_client=redis_client,
+            agent_registry=agent_registry,
         )
 
         self.settings = settings
@@ -130,7 +137,7 @@ class ValidatorAgent(BaseAgent):
         await self.database.close_async()
         await super().stop()
 
-    async def handle_message(self, message: Message) -> Optional[ResponseMessage]:
+    async def handle_message(self, message: RequestMessage) -> Optional[ResponseMessage]:
         """Handle incoming validation requests."""
         try:
             if message.action == ActionType.SETUP_ENVIRONMENT:
@@ -157,7 +164,7 @@ class ValidatorAgent(BaseAgent):
                 error={"message": str(e), "type": type(e).__name__},
             )
 
-    async def _handle_setup_environment(self, message: Message) -> ResponseMessage:
+    async def _handle_setup_environment(self, message: RequestMessage) -> ResponseMessage:
         """Handle environment setup request."""
         cve_id = message.payload.get("cve_id")
         vuln_type = message.payload.get("vuln_type", "generic")
@@ -220,7 +227,7 @@ class ValidatorAgent(BaseAgent):
                 error={"message": str(e), "type": type(e).__name__},
             )
 
-    async def _handle_validate_exploit(self, message: Message) -> ResponseMessage:
+    async def _handle_validate_exploit(self, message: RequestMessage) -> ResponseMessage:
         """Handle exploit validation request."""
         cve_id = message.payload.get("cve_id")
         exploit = message.payload.get("exploit")

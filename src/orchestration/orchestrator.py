@@ -11,10 +11,8 @@ from typing import Any, Optional
 import structlog
 
 from src.agents.base_agent import BaseAgent
-from src.agents.specialized_exploits.orchestrator import ExploitOrchestrator, OrchestratorConfig
-from src.agents.specialized_exploits.vffinder_analyzer import VFFinderAnalyzer
-from src.agents.specialized_exploits.base_exploit_agent import AnalysisContext
 from src.communication.agent_registry import AgentCapability
+from src.communication.message_broker import StreamNames
 from src.communication.protocol import (
     ActionType,
     EventType,
@@ -51,17 +49,20 @@ class Orchestrator(BaseAgent):
         self,
         agent_id: str = "orchestrator",
         redis_client: Optional[RedisClient] = None,
+        agent_registry: Optional[Any] = None,
         enable_vffinder: bool = True,
         enable_feedback_loop: bool = True,
         llm_provider: str = "anthropic",
     ):
         """Initialize orchestrator."""
+        self.redis_client = redis_client or RedisClient()
+
         super().__init__(
             agent_id=agent_id,
             agent_type="orchestrator",
+            redis_client=self.redis_client,
+            agent_registry=agent_registry,
         )
-
-        self.redis_client = redis_client or RedisClient()
         self._active_workflows: dict[str, WorkflowStateMachine] = {}
 
         self.logger = logger.bind(
@@ -69,38 +70,13 @@ class Orchestrator(BaseAgent):
             agent_id=self.agent_id,
         )
 
-        # Initialize autonomous components
+        # Store configuration flags (kept for compatibility)
         self.enable_vffinder = enable_vffinder
         self.enable_feedback_loop = enable_feedback_loop
         self.llm_provider = llm_provider
 
-        # Initialize VFFinder analyzer
-        if self.enable_vffinder:
-            try:
-                self.vffinder_analyzer = VFFinderAnalyzer(
-                    llm_provider=llm_provider,
-                    use_few_shot=True,
-                    use_call_graph=True,
-                )
-                self.logger.info("vffinder_analyzer_initialized")
-            except Exception as e:
-                self.logger.warning("vffinder_init_failed", error=str(e))
-                self.vffinder_analyzer = None
-        else:
-            self.vffinder_analyzer = None
-
-        # Initialize exploit orchestrator
-        try:
-            exploit_config = OrchestratorConfig(
-                use_llm=True,
-                llm_provider=llm_provider,
-                fetch_source_code=True,
-            )
-            self.exploit_orchestrator = ExploitOrchestrator(exploit_config)
-            self.logger.info("exploit_orchestrator_initialized")
-        except Exception as e:
-            self.logger.error("exploit_orchestrator_init_failed", error=str(e))
-            raise OrchestrationException(f"Failed to initialize exploit orchestrator: {e}")
+        # Note: Analysis and generation are now delegated to AnalyzerAgent and GeneratorAgent
+        # These flags are kept for backward compatibility but no longer used internally
 
     def get_capabilities(self) -> list[AgentCapability]:
         """Return orchestrator capabilities."""
@@ -129,6 +105,19 @@ class Orchestrator(BaseAgent):
                 parameters={"workflow_id": "string"},
                 timeout=30,
             ),
+        ]
+
+    def get_subscribed_streams(self) -> list[str]:
+        """
+        Orchestrator subscribes to REQUESTS, RESPONSES, and EVENTS streams.
+
+        Returns:
+            List of stream names
+        """
+        return [
+            StreamNames.REQUESTS,  # For workflow control requests
+            StreamNames.RESPONSES,  # For responses from other agents
+            StreamNames.EVENTS,  # For events from agents
         ]
 
     async def handle_message(self, message: Message) -> Optional[ResponseMessage]:
@@ -286,19 +275,6 @@ class Orchestrator(BaseAgent):
             await self._store_workflow(state_machine.context)
 
             # Find scraper agents
-            # Debug: List all agents first
-            all_agents = await self.agent_registry.list_agents()
-            self.logger.info(
-                "all_registered_agents",
-                count=len(all_agents),
-                agents=[{
-                    "id": a.agent_id,
-                    "type": a.agent_type,
-                    "status": a.status.value,
-                    "capabilities": [c.action for c in a.capabilities]
-                } for a in all_agents]
-            )
-
             scraper_agents = await self.agent_registry.find_agent_by_capability(
                 ActionType.SCRAPE_CVE.value
             )
@@ -349,6 +325,25 @@ class Orchestrator(BaseAgent):
         """Handle successful task completion."""
         current_state = state_machine.context.state
 
+        # Check if this is a refinement response
+        if message.payload.get("exploit") and state_machine.context.metadata.get("awaiting_refinement"):
+            # Handle refinement completion
+            self.logger.info(
+                "exploit_refined",
+                workflow_id=state_machine.context.workflow_id,
+                refinement_attempt=state_machine.context.metadata.get("refinement_attempts", 0),
+            )
+
+            # Update generation result with refined exploit
+            refined_exploit = message.payload.get("exploit")
+            state_machine.context.generation_result["exploit"] = refined_exploit
+            state_machine.context.metadata["awaiting_refinement"] = False
+            await self._store_workflow(state_machine.context)
+
+            # Re-run validation with refined exploit
+            await self._start_validation(state_machine)
+            return
+
         # Determine transition based on current state
         if current_state == WorkflowState.SCRAPING:
             state_machine.transition(
@@ -360,18 +355,28 @@ class Orchestrator(BaseAgent):
             await self._start_analysis(state_machine)
 
         elif current_state == WorkflowState.ANALYZING:
+            # AnalyzerAgent returns: {"cve_id": ..., "workflow_id": ..., "analysis": {...}}
+            # Extract the "analysis" field for storage
+            analysis_data = message.payload.get("analysis", {})
             state_machine.transition(
                 WorkflowTransition.ANALYZE_SUCCESS,
-                result=message.payload,
+                result=analysis_data,
             )
             await self._store_workflow(state_machine.context)
             # Continue to generation
             await self._start_generation(state_machine)
 
         elif current_state == WorkflowState.GENERATING:
+            # GeneratorAgent returns: {"cve_id": ..., "workflow_id": ..., "exploit": {...}}
+            # Store full payload including exploit
+            generation_data = {
+                "exploit": message.payload.get("exploit", {}),
+                "generation_method": "generator_agent",
+                "success": True,
+            }
             state_machine.transition(
                 WorkflowTransition.GENERATE_SUCCESS,
-                result=message.payload,
+                result=generation_data,
             )
             await self._store_workflow(state_machine.context)
             # Continue to validation
@@ -382,6 +387,8 @@ class Orchestrator(BaseAgent):
                 WorkflowTransition.VALIDATE_SUCCESS,
                 result=message.payload,
             )
+            # Clear refinement attempts on successful validation
+            state_machine.context.metadata["refinement_attempts"] = 0
             await self._store_workflow(state_machine.context)
             # Continue to reporting
             await self._start_reporting(state_machine)
@@ -414,6 +421,37 @@ class Orchestrator(BaseAgent):
             error=error,
         )
 
+        # Special handling for validation failures with feedback loop
+        if current_state == WorkflowState.VALIDATING and self.enable_feedback_loop:
+            max_refinements = 3
+            refinement_attempts = state_machine.context.metadata.get("refinement_attempts", 0)
+
+            if refinement_attempts < max_refinements:
+                # Try to refine exploit based on validation feedback
+                validation_feedback = message.payload.get("feedback", error)
+
+                self.logger.info(
+                    "triggering_feedback_loop",
+                    workflow_id=state_machine.context.workflow_id,
+                    attempt=refinement_attempts + 1,
+                    max_attempts=max_refinements,
+                )
+
+                # Mark that we're awaiting refinement
+                state_machine.context.metadata["awaiting_refinement"] = True
+                await self._store_workflow(state_machine.context)
+
+                # Trigger exploit refinement
+                await self._refine_exploit(state_machine, validation_feedback)
+                return  # Don't transition to failure yet
+
+            else:
+                self.logger.warning(
+                    "max_refinement_attempts_reached",
+                    workflow_id=state_machine.context.workflow_id,
+                    attempts=refinement_attempts,
+                )
+
         # Determine failure transition
         failure_transitions = {
             WorkflowState.SCRAPING: WorkflowTransition.SCRAPE_FAILURE,
@@ -438,100 +476,73 @@ class Orchestrator(BaseAgent):
                 await self._store_workflow(state_machine.context)
 
     async def _start_analysis(self, state_machine: WorkflowStateMachine) -> None:
-        """Start analysis phase with VFFinder or fallback analyzer."""
+        """Start analysis phase with AnalyzerAgent."""
         try:
-            # Transition to analyzing
-            state_machine.transition(WorkflowTransition.START)
-            await self._store_workflow(state_machine.context)
-
+            # Note: State should already be ANALYZING from previous SCRAPE_SUCCESS transition
             # Get CVE data from scraping results
-            scraping_result = state_machine.context.results.get("scraping", {})
+            scraping_result = state_machine.context.scraping_result or {}
             cve_id = state_machine.context.cve_id
-            cve_description = scraping_result.get("description", "")
-            vulnerability_type = scraping_result.get("vulnerability_type")
-            source_code = scraping_result.get("source_code")
-            repo_url = scraping_result.get("repo_url")
-            vulnerable_file = scraping_result.get("vulnerable_file")
+            workflow_id = state_machine.context.workflow_id
 
             self.logger.info(
                 "starting_analysis",
                 cve_id=cve_id,
-                has_source_code=source_code is not None,
-                use_vffinder=self.vffinder_analyzer is not None,
+                workflow_id=workflow_id,
             )
 
-            analysis_result = None
+            # Find analyzer agents
+            analyzer_agents = await self.agent_registry.find_agent_by_capability(
+                ActionType.ANALYZE_VULNERABILITY.value
+            )
 
-            # Try VFFinder analyzer if enabled and source code available
-            if self.vffinder_analyzer and source_code:
-                try:
-                    self.logger.info("using_vffinder_analyzer")
-                    vffinder_result = self.vffinder_analyzer.analyze(
-                        cve_id=cve_id,
-                        description=cve_description,
-                        source_code=source_code,
-                    )
-
-                    # Convert VFFinder result to AnalysisContext
-                    analysis_result = {
-                        "vulnerability_type": vffinder_result.vulnerability_type,
-                        "confidence_score": vffinder_result.confidence_score,
-                        "attack_vectors": [vffinder_result.cve_entities.attack_vector],
-                        "root_cause": vffinder_result.cve_entities.root_cause,
-                        "impact": vffinder_result.cve_entities.impact,
-                        "exploitable_functions": vffinder_result.matched_functions,
-                        "vulnerable_components": vffinder_result.cve_entities.vulnerability_components,
-                        "exploit_strategy": vffinder_result.exploit_strategy,
-                        "analyzer": "vffinder",
-                        "llm_model": vffinder_result.llm_model,
-                    }
-
-                    self.logger.info(
-                        "vffinder_analysis_complete",
-                        vulnerability_type=vffinder_result.vulnerability_type,
-                        confidence=vffinder_result.confidence_score,
-                        matched_functions=len(vffinder_result.matched_functions),
-                    )
-
-                except Exception as e:
-                    self.logger.warning("vffinder_analysis_failed", error=str(e))
-                    analysis_result = None
-
-            # Fallback to basic analysis if VFFinder not available or failed
-            if analysis_result is None:
-                self.logger.info("using_fallback_analysis")
-
-                # Use ExploitOrchestrator's classification
-                analysis = self.exploit_orchestrator.analyze_cve(
-                    cve_id=cve_id,
-                    description=cve_description,
-                    vulnerability_type=vulnerability_type,
+            if not analyzer_agents:
+                self.logger.error("no_analyzer_agents_found")
+                state_machine.transition(
+                    WorkflowTransition.ANALYZE_FAILURE,
+                    error={"message": "No analyzer agents available"},
                 )
+                await self._store_workflow(state_machine.context)
+                return
 
-                analysis_result = {
-                    "vulnerability_type": analysis.category.value,
-                    "confidence_score": analysis.confidence,
-                    "subcategory": analysis.subcategory,
-                    "analyzer": "exploit_orchestrator",
-                    "exploit_strategy": f"Generate {analysis.category.value} exploit targeting {analysis.subcategory or 'standard'} variant",
-                }
+            # Prepare CVE data for analyzer
+            cve_data = {
+                "cve_id": cve_id,
+                "description": scraping_result.get("description", ""),
+                "vulnerability_type": scraping_result.get("vulnerability_type"),
+                "cvss_score": scraping_result.get("cvss_score", "N/A"),
+                "severity": scraping_result.get("severity", "Unknown"),
+                "cwe_id": scraping_result.get("cwe_id", "Unknown"),
+                "affected_product": scraping_result.get("affected_product"),
+                "affected_versions": scraping_result.get("affected_versions", []),
+                "references": scraping_result.get("references", []),
+            }
 
-            # Store analysis result in context
-            state_machine.context.results["analysis"] = analysis_result
+            # Use first available analyzer
+            analyzer = analyzer_agents[0]
 
-            # Transition to success
-            state_machine.transition(
-                WorkflowTransition.ANALYZE_SUCCESS,
-                result=analysis_result,
+            # Send analysis request
+            request = create_request(
+                sender=self.agent_id,
+                recipient=analyzer.agent_id,
+                action=ActionType.ANALYZE_VULNERABILITY,
+                payload={
+                    "workflow_id": workflow_id,
+                    "cve_id": cve_id,
+                    "cve_data": cve_data,
+                },
+                priority=Priority.HIGH,
             )
-            await self._store_workflow(state_machine.context)
+
+            await self.message_broker.send_message(request)
 
             self.logger.info(
-                "analysis_complete",
-                cve_id=cve_id,
-                vulnerability_type=analysis_result.get("vulnerability_type"),
-                analyzer=analysis_result.get("analyzer"),
+                "analysis_request_sent",
+                workflow_id=workflow_id,
+                analyzer=analyzer.agent_id,
             )
+
+            # Response will be handled by _handle_response
+            # Don't transition here - wait for analyzer response
 
         except Exception as e:
             self.logger.error("analysis_failed", error=str(e))
@@ -542,106 +553,62 @@ class Orchestrator(BaseAgent):
             await self._store_workflow(state_machine.context)
 
     async def _start_generation(self, state_machine: WorkflowStateMachine) -> None:
-        """Start generation phase with exploit orchestrator and optional feedback loop."""
+        """Start generation phase with GeneratorAgent."""
         try:
-            # Transition to generating
-            state_machine.transition(WorkflowTransition.START)
-            await self._store_workflow(state_machine.context)
-
+            # Note: State should already be GENERATING from previous ANALYZE_SUCCESS transition
             # Get data from previous phases
-            scraping_result = state_machine.context.results.get("scraping", {})
-            analysis_result = state_machine.context.results.get("analysis", {})
-
+            analysis_result = state_machine.context.analysis_result or {}
             cve_id = state_machine.context.cve_id
-            cve_description = scraping_result.get("description", "")
-            vulnerability_type = analysis_result.get("vulnerability_type")
-            repo_url = scraping_result.get("repo_url")
-            vulnerable_file = scraping_result.get("vulnerable_file")
+            workflow_id = state_machine.context.workflow_id
             target_url = state_machine.context.metadata.get("target_url", "http://localhost:8080")
 
             self.logger.info(
                 "starting_generation",
                 cve_id=cve_id,
-                vulnerability_type=vulnerability_type,
-                feedback_loop_enabled=self.enable_feedback_loop,
+                workflow_id=workflow_id,
             )
 
-            # Build analysis context for generation
-            analysis_context = None
-            if analysis_result.get("analyzer") == "vffinder":
-                analysis_context = AnalysisContext(
-                    vulnerability_type=vulnerability_type,
-                    attack_vectors=analysis_result.get("attack_vectors", []),
-                    root_cause=analysis_result.get("root_cause", ""),
-                    impact=analysis_result.get("impact", ""),
-                    exploitable_functions=analysis_result.get("exploitable_functions", []),
-                    vulnerable_components=analysis_result.get("vulnerable_components", []),
-                    exploit_strategy=analysis_result.get("exploit_strategy", ""),
-                    confidence_score=analysis_result.get("confidence_score", 0.5),
-                )
-
-            generation_result = None
-
-            # Use feedback loop if enabled
-            if self.enable_feedback_loop:
-                try:
-                    self.logger.info("using_feedback_loop_generation")
-
-                    # Note: Feedback loop requires an executor function
-                    # Since we don't have validation environment yet, we'll generate without executor
-                    # The feedback loop will be used during validation phase instead
-                    generation_result = self.exploit_orchestrator.generate_exploit(
-                        cve_id=cve_id,
-                        description=cve_description,
-                        target_url=target_url,
-                        vulnerability_type=vulnerability_type,
-                        repo_url=repo_url,
-                        vulnerable_file=vulnerable_file,
-                        analysis_context=analysis_context,
-                    )
-
-                    # Store that feedback loop should be used in validation
-                    generation_result["use_feedback_in_validation"] = True
-
-                except Exception as e:
-                    self.logger.warning("feedback_loop_generation_failed", error=str(e))
-                    generation_result = None
-
-            # Fallback or direct generation
-            if generation_result is None or not generation_result.get("success"):
-                self.logger.info("using_direct_generation")
-
-                generation_result = self.exploit_orchestrator.generate_exploit(
-                    cve_id=cve_id,
-                    description=cve_description,
-                    target_url=target_url,
-                    vulnerability_type=vulnerability_type,
-                    repo_url=repo_url,
-                    vulnerable_file=vulnerable_file,
-                    analysis_context=analysis_context,
-                )
-
-            if not generation_result.get("success"):
-                raise OrchestrationException(
-                    f"Exploit generation failed: {generation_result.get('error', 'Unknown error')}"
-                )
-
-            # Store generation result
-            state_machine.context.results["generation"] = generation_result
-
-            # Transition to success
-            state_machine.transition(
-                WorkflowTransition.GENERATE_SUCCESS,
-                result=generation_result,
+            # Find generator agents
+            generator_agents = await self.agent_registry.find_agent_by_capability(
+                ActionType.GENERATE_EXPLOIT.value
             )
-            await self._store_workflow(state_machine.context)
+
+            if not generator_agents:
+                self.logger.error("no_generator_agents_found")
+                state_machine.transition(
+                    WorkflowTransition.GENERATE_FAILURE,
+                    error={"message": "No generator agents available"},
+                )
+                await self._store_workflow(state_machine.context)
+                return
+
+            # Use first available generator
+            generator = generator_agents[0]
+
+            # Send generation request
+            request = create_request(
+                sender=self.agent_id,
+                recipient=generator.agent_id,
+                action=ActionType.GENERATE_EXPLOIT,
+                payload={
+                    "workflow_id": workflow_id,
+                    "cve_id": cve_id,
+                    "analysis": analysis_result,
+                    "target_url": target_url,
+                },
+                priority=Priority.HIGH,
+            )
+
+            await self.message_broker.send_message(request)
 
             self.logger.info(
-                "generation_complete",
-                cve_id=cve_id,
-                generation_method=generation_result.get("generation_method"),
-                has_exploit_code=bool(generation_result.get("exploit", {}).get("code")),
+                "generation_request_sent",
+                workflow_id=workflow_id,
+                generator=generator.agent_id,
             )
+
+            # Response will be handled by _handle_response
+            # Don't transition here - wait for generator response
 
         except Exception as e:
             self.logger.error("generation_failed", error=str(e))
@@ -651,15 +618,85 @@ class Orchestrator(BaseAgent):
             )
             await self._store_workflow(state_machine.context)
 
+    async def _refine_exploit(self, state_machine: WorkflowStateMachine, validation_feedback: dict) -> None:
+        """Refine exploit based on validation feedback (feedback loop)."""
+        try:
+            generation_result = state_machine.context.generation_result or {}
+            cve_id = state_machine.context.cve_id
+            workflow_id = state_machine.context.workflow_id
+            exploit_data = generation_result.get("exploit", {})
+            exploit_code = exploit_data.get("code", "")
+
+            self.logger.info(
+                "refining_exploit",
+                cve_id=cve_id,
+                workflow_id=workflow_id,
+                refinement_attempt=state_machine.context.metadata.get("refinement_attempts", 0) + 1,
+            )
+
+            # Find generator agents
+            generator_agents = await self.agent_registry.find_agent_by_capability(
+                ActionType.REFINE_EXPLOIT.value
+            )
+
+            if not generator_agents:
+                self.logger.warning("no_generator_agents_for_refinement")
+                # Can't refine without generator, mark validation as failed
+                state_machine.transition(
+                    WorkflowTransition.VALIDATE_FAILURE,
+                    error={"message": "Cannot refine exploit - no generator agents available"},
+                )
+                await self._store_workflow(state_machine.context)
+                return
+
+            # Use first available generator
+            generator = generator_agents[0]
+
+            # Send refinement request
+            request = create_request(
+                sender=self.agent_id,
+                recipient=generator.agent_id,
+                action=ActionType.REFINE_EXPLOIT,
+                payload={
+                    "workflow_id": workflow_id,
+                    "cve_id": cve_id,
+                    "exploit_code": exploit_code,
+                    "feedback": validation_feedback,
+                },
+                priority=Priority.HIGH,
+            )
+
+            await self.message_broker.send_message(request)
+
+            # Increment refinement counter
+            state_machine.context.metadata["refinement_attempts"] = (
+                state_machine.context.metadata.get("refinement_attempts", 0) + 1
+            )
+            await self._store_workflow(state_machine.context)
+
+            self.logger.info(
+                "refinement_request_sent",
+                workflow_id=workflow_id,
+                generator=generator.agent_id,
+            )
+
+            # Response will be handled by _handle_response
+            # After refinement, it will re-run validation
+
+        except Exception as e:
+            self.logger.error("refinement_failed", error=str(e))
+            state_machine.transition(
+                WorkflowTransition.VALIDATE_FAILURE,
+                error={"message": f"Exploit refinement failed: {e}"},
+            )
+            await self._store_workflow(state_machine.context)
+
     async def _start_validation(self, state_machine: WorkflowStateMachine) -> None:
         """Start validation phase with ValidatorAgent."""
         try:
-            # Transition to validating
-            state_machine.transition(WorkflowTransition.START)
-            await self._store_workflow(state_machine.context)
-
+            # Note: State should already be VALIDATING from previous GENERATE_SUCCESS transition
             # Get data from previous phases
-            generation_result = state_machine.context.results.get("generation", {})
+            generation_result = state_machine.context.generation_result or {}
             cve_id = state_machine.context.cve_id
 
             exploit_data = generation_result.get("exploit", {})
@@ -677,63 +714,46 @@ class Orchestrator(BaseAgent):
 
             if not validator_agents:
                 self.logger.warning("no_validator_agents_found")
-                # Skip validation if no validator available
-                validation_result = {
-                    "success": False,
-                    "skipped": True,
-                    "reason": "No validator agents available",
-                }
-            else:
-                # Use first available validator
-                validator = validator_agents[0]
-
-                # Send validation request
-                request = create_request(
-                    sender=self.agent_id,
-                    recipient=validator.agent_id,
-                    action=ActionType.VALIDATE_EXPLOIT,
-                    payload={
-                        "workflow_id": state_machine.context.workflow_id,
-                        "cve_id": cve_id,
-                        "exploit": exploit_data,
-                    },
-                    priority=Priority.HIGH,
-                )
-
-                # Send and wait for response
-                await self.message_broker.send_message(request)
-
-                self.logger.info(
-                    "validation_request_sent",
-                    validator=validator.agent_id,
-                    workflow_id=state_machine.context.workflow_id,
-                )
-
-                # Note: Response will be handled by _handle_response
-                # For now, we'll store a pending status
-                validation_result = {
-                    "status": "pending",
-                    "validator": validator.agent_id,
-                    "request_id": request.message_id,
-                }
-
-            # Store validation result
-            state_machine.context.results["validation"] = validation_result
-
-            # If validation was skipped or pending, transition to success
-            # Real validation results will be handled in _handle_response
-            if validation_result.get("skipped") or validation_result.get("status") == "pending":
+                # Skip validation - transition to success and continue to reporting
                 state_machine.transition(
                     WorkflowTransition.VALIDATE_SUCCESS,
-                    result=validation_result,
+                    result={
+                        "success": False,
+                        "skipped": True,
+                        "reason": "No validator agents available",
+                    },
                 )
                 await self._store_workflow(state_machine.context)
+                # Continue to reporting since validation was skipped
+                await self._start_reporting(state_machine)
+                return
+
+            # Use first available validator
+            validator = validator_agents[0]
+
+            # Send validation request
+            request = create_request(
+                sender=self.agent_id,
+                recipient=validator.agent_id,
+                action=ActionType.VALIDATE_EXPLOIT,
+                payload={
+                    "workflow_id": state_machine.context.workflow_id,
+                    "cve_id": cve_id,
+                    "exploit": exploit_data,
+                },
+                priority=Priority.HIGH,
+            )
+
+            await self.message_broker.send_message(request)
 
             self.logger.info(
-                "validation_initiated",
-                cve_id=cve_id,
-                status=validation_result.get("status", "unknown"),
+                "validation_request_sent",
+                validator=validator.agent_id,
+                workflow_id=state_machine.context.workflow_id,
             )
+
+            # Note: Response will be handled by _handle_response
+            # Don't transition here - wait for validator response
 
         except Exception as e:
             self.logger.error("validation_failed", error=str(e))
@@ -746,18 +766,15 @@ class Orchestrator(BaseAgent):
     async def _start_reporting(self, state_machine: WorkflowStateMachine) -> None:
         """Start reporting phase with ReportingAgent."""
         try:
-            # Transition to reporting
-            state_machine.transition(WorkflowTransition.START)
-            await self._store_workflow(state_machine.context)
-
+            # Note: State should already be REPORTING from previous VALIDATE_SUCCESS transition
             # Collect all workflow data
             cve_id = state_machine.context.cve_id
             workflow_id = state_machine.context.workflow_id
 
-            scraping_result = state_machine.context.results.get("scraping", {})
-            analysis_result = state_machine.context.results.get("analysis", {})
-            generation_result = state_machine.context.results.get("generation", {})
-            validation_result = state_machine.context.results.get("validation", {})
+            scraping_result = state_machine.context.scraping_result or {}
+            analysis_result = state_machine.context.analysis_result or {}
+            generation_result = state_machine.context.generation_result or {}
+            validation_result = state_machine.context.validation_result or {}
 
             self.logger.info(
                 "starting_reporting",
@@ -804,63 +821,46 @@ class Orchestrator(BaseAgent):
 
             if not reporter_agents:
                 self.logger.warning("no_reporter_agents_found")
-                # Create a basic report locally as fallback
-                report_result = {
-                    "success": False,
-                    "skipped": True,
-                    "reason": "No reporter agents available",
-                }
-            else:
-                # Use first available reporter
-                reporter = reporter_agents[0]
-
-                # Send reporting request
-                request = create_request(
-                    sender=self.agent_id,
-                    recipient=reporter.agent_id,
-                    action=ActionType.GENERATE_REPORT,
-                    payload={
-                        "workflow_id": workflow_id,
-                        "cve_id": cve_id,
-                        "workflow_data": workflow_data,
-                        "output_format": "markdown",
-                    },
-                    priority=Priority.NORMAL,
-                )
-
-                # Send and wait for response
-                await self.message_broker.send_message(request)
-
-                self.logger.info(
-                    "reporting_request_sent",
-                    reporter=reporter.agent_id,
-                    workflow_id=workflow_id,
-                )
-
-                # Note: Response will be handled by _handle_response
-                report_result = {
-                    "status": "pending",
-                    "reporter": reporter.agent_id,
-                    "request_id": request.message_id,
-                }
-
-            # Store report result
-            state_machine.context.results["reporting"] = report_result
-
-            # If reporting was skipped or pending, transition to success
-            # Real reporting results will be handled in _handle_response
-            if report_result.get("skipped") or report_result.get("status") == "pending":
+                # Skip reporting - transition to completed
                 state_machine.transition(
                     WorkflowTransition.REPORT_SUCCESS,
-                    result=report_result,
+                    result={
+                        "success": False,
+                        "skipped": True,
+                        "reason": "No reporter agents available",
+                    },
                 )
                 await self._store_workflow(state_machine.context)
+                # Workflow completes here
+                return
+
+            # Use first available reporter
+            reporter = reporter_agents[0]
+
+            # Send reporting request
+            request = create_request(
+                sender=self.agent_id,
+                recipient=reporter.agent_id,
+                action=ActionType.GENERATE_REPORT,
+                payload={
+                    "workflow_id": workflow_id,
+                    "cve_id": cve_id,
+                    "workflow_data": workflow_data,
+                    "output_format": "markdown",
+                },
+                priority=Priority.NORMAL,
+            )
+
+            await self.message_broker.send_message(request)
 
             self.logger.info(
-                "reporting_initiated",
-                cve_id=cve_id,
-                status=report_result.get("status", "unknown"),
+                "reporting_request_sent",
+                reporter=reporter.agent_id,
+                workflow_id=workflow_id,
             )
+
+            # Note: Response will be handled by _handle_response
+            # Don't transition here - wait for reporter response
 
         except Exception as e:
             self.logger.error("reporting_failed", error=str(e))
