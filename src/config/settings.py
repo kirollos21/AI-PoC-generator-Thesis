@@ -132,6 +132,74 @@ class DockerSettings(BaseSettings):
     cleanup_delay: int = Field(default=10, description="Delay before cleanup in seconds")
 
 
+class ValidationSettings(BaseSettings):
+    """Validation configuration."""
+
+    model_config = SettingsConfigDict(
+        env_prefix="VALIDATION_",
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    # Mandatory validation
+    mandatory_validation: bool = Field(default=True, description="Make validation mandatory (fail if unavailable)")
+    fail_on_validation_error: bool = Field(default=False, description="Fail workflow if validation execution fails")
+
+    # Network configuration
+    network_mode: str = Field(default="bridge", description="Docker network mode (none, bridge, host)")
+    allow_external_network: bool = Field(default=False, description="Allow external network access")
+    target_network_name: str = Field(default="poc-validation-network", description="Validation network name")
+
+    # Target configuration
+    default_target_url: str = Field(default="http://dvwa:80", description="Default target URL")
+
+    # Execution settings
+    execution_timeout: int = Field(default=300, description="Exploit execution timeout in seconds")
+    pre_validation_checks: bool = Field(default=True, description="Run pre-validation checks")
+    post_validation_analysis: bool = Field(default=True, description="Run post-validation analysis")
+
+    # Enhanced monitoring
+    enable_enhanced_monitoring: bool = Field(default=True, description="Enable enhanced monitoring")
+    monitor_network: bool = Field(default=True, description="Monitor network traffic")
+    monitor_filesystem: bool = Field(default=True, description="Monitor filesystem changes")
+    monitor_processes: bool = Field(default=True, description="Monitor process activity")
+
+    # Success criteria
+    min_success_score: float = Field(default=0.5, description="Minimum success score (0.0-1.0)")
+
+    # Refinement loop
+    enable_auto_refinement: bool = Field(default=True, description="Auto-refine on validation failure")
+    max_refinement_iterations: int = Field(default=3, description="Max refinement attempts")
+
+    # Feedback loop configuration
+    feedback_loop_enabled: bool = Field(
+        default=True,
+        description="Enable sophisticated feedback loop with failure analysis"
+    )
+    feedback_max_iterations: int = Field(
+        default=5,
+        description="Maximum refinement iterations with feedback loop"
+    )
+    feedback_min_improvement: float = Field(
+        default=0.1,
+        description="Minimum score improvement to continue refinement (plateau detection)"
+    )
+
+    # Vulnerable target images
+    target_images: dict = Field(
+        default_factory=lambda: {
+            "sqli": "vulnerables/web-dvwa:latest",
+            "xss": "vulnerables/web-dvwa:latest",
+            "rce": "ubuntu:20.04",
+            "path_traversal": "nginx:alpine",
+            "ssrf": "ubuntu:20.04",
+            "default": "ubuntu:20.04"
+        },
+        description="Docker images for different vulnerability types"
+    )
+
+
 class ScraperSettings(BaseSettings):
     """Web scraper configuration."""
 
@@ -162,6 +230,50 @@ class ScraperSettings(BaseSettings):
     user_agent: str = Field(
         default="POC-Generator/0.1.0 (Security Research)",
         description="User agent string",
+    )
+
+
+class AnalyzerSettings(BaseSettings):
+    """Analyzer configuration."""
+
+    model_config = SettingsConfigDict(
+        env_prefix="ANALYZER_",
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    # VFFinder integration (ASE'24 research paper approach)
+    enable_vffinder: bool = Field(
+        default=True,
+        description="Enable VFFinder for advanced vulnerability analysis (25% accuracy improvement)"
+    )
+    vffinder_use_examples: bool = Field(
+        default=True,
+        description="Use few-shot learning with CVE examples (14.2% accuracy improvement)"
+    )
+    vffinder_use_callgraph: bool = Field(
+        default=True,
+        description="Enable call graph analysis with entity propagation (10.8% accuracy improvement)"
+    )
+    vffinder_multi_file: bool = Field(
+        default=True,
+        description="Enable multi-file analysis for complex vulnerabilities"
+    )
+    vffinder_max_description_chars: int = Field(
+        default=3000,
+        description="Maximum CVE description length for VFFinder"
+    )
+    vffinder_max_source_code_chars: int = Field(
+        default=8000,
+        description="Maximum source code length for VFFinder"
+    )
+
+    # General analyzer settings
+    timeout: int = Field(default=300, description="Analysis timeout in seconds")
+    require_source_code: bool = Field(
+        default=False,
+        description="Require source code for analysis (fail if unavailable)"
     )
 
 
@@ -240,7 +352,9 @@ class Settings(BaseSettings):
     redis: RedisSettings = Field(default_factory=RedisSettings)
     llm: LLMSettings = Field(default_factory=LLMSettings)
     docker: DockerSettings = Field(default_factory=DockerSettings)
+    validation: ValidationSettings = Field(default_factory=ValidationSettings)
     scraper: ScraperSettings = Field(default_factory=ScraperSettings)
+    analyzer: AnalyzerSettings = Field(default_factory=AnalyzerSettings)
     agent: AgentSettings = Field(default_factory=AgentSettings)
     logging: LoggingSettings = Field(default_factory=LoggingSettings)
 

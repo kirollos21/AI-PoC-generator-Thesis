@@ -5,7 +5,7 @@ Generates proof-of-concept exploits based on vulnerability analysis.
 Uses templates for common patterns and LLMs for complex vulnerabilities.
 """
 
-from typing import Any, Optional
+from typing import Any, Optional, List
 
 import structlog
 
@@ -18,6 +18,35 @@ from src.communication.protocol import (
 )
 from src.config.settings import settings
 from src.utils.exceptions import GenerationException
+
+# Import specialized LLM-powered generators
+from src.agents.specialized_exploits.generators import (
+    create_llm_sqli_exploit,
+    create_llm_xss_exploit,
+    create_llm_cmdi_exploit,
+    create_llm_path_traversal_exploit,
+    create_llm_ssrf_exploit,
+    create_llm_deserialization_exploit,
+    create_llm_auth_bypass_exploit,
+)
+from src.agents.specialized_exploits.base_exploit_agent import (
+    ExploitGenerationContext,
+    SourceCodeContext,
+    AnalysisContext,
+)
+
+# Import feedback loop components
+from src.agents.specialized_exploits.feedback_loop.failure_analyzer import (
+    FailureAnalyzer,
+)
+from src.agents.specialized_exploits.feedback_loop.technique_tracker import (
+    TechniqueTracker,
+)
+from src.agents.specialized_exploits.feedback_loop.models import (
+    ExecutionFeedback,
+    FailureAnalysis,
+    FeedbackLoopConfig,
+)
 
 logger = structlog.get_logger()
 
@@ -398,6 +427,12 @@ class GeneratorAgent(BaseAgent):
         self.settings = settings
         self.llm_client = None  # Initialized on start
 
+        # Feedback loop components (initialized on start)
+        self.failure_analyzer = None
+
+        # Workflow-scoped technique trackers to maintain state across refinements
+        self.workflow_technique_trackers = {}  # workflow_id -> TechniqueTracker
+
         self.logger = logger.bind(
             component="generator_agent",
             agent_id=self.agent_id,
@@ -456,6 +491,13 @@ class GeneratorAgent(BaseAgent):
             # Continue without LLM - can still use templates
             self.llm_client = None
 
+        # Initialize feedback loop components
+        try:
+            self.failure_analyzer = FailureAnalyzer()
+            self.logger.info("feedback_loop_components_initialized")
+        except Exception as e:
+            self.logger.error("feedback_loop_init_failed", error=str(e))
+
         await super().start()
 
     async def handle_message(self, message: Message) -> Optional[ResponseMessage]:
@@ -485,6 +527,52 @@ class GeneratorAgent(BaseAgent):
                 error={"message": str(e), "type": type(e).__name__},
             )
 
+    def _convert_analysis_to_context(
+        self,
+        cve_id: str,
+        analysis: dict,
+        target_url: str,
+    ) -> ExploitGenerationContext:
+        """Convert analysis dict to ExploitGenerationContext for specialized generators."""
+
+        # Build AnalysisContext from analyzer results
+        analysis_context = AnalysisContext(
+            vulnerability_type=analysis.get("vulnerability_type"),
+            severity_assessment=analysis.get("severity_assessment"),
+            attack_vectors=analysis.get("attack_vectors", []),
+            exploitable_functions=analysis.get("exploitable_functions", []),
+            input_validation_gaps=analysis.get("input_validation_gaps", []),
+            exploit_strategy=analysis.get("exploit_strategy"),
+            code_analysis=analysis.get("code_analysis"),
+            confidence_score=analysis.get("confidence_score"),
+        )
+
+        # Build SourceCodeContext if available
+        source_code_context = None
+        if analysis.get("source_code") or analysis.get("code_snippet"):
+            source_code_context = SourceCodeContext(
+                repository_url=analysis.get("repository_url"),
+                file_path=analysis.get("file_path"),
+                code_snippet=analysis.get("code_snippet") or analysis.get("source_code"),
+                language=analysis.get("language"),
+                framework=analysis.get("framework"),
+                vulnerable_function=analysis.get("vulnerable_function"),
+                vulnerable_line=analysis.get("vulnerable_line"),
+            )
+
+        # Build full exploit generation context
+        return ExploitGenerationContext(
+            cve_id=cve_id,
+            description=analysis.get("vulnerability_description", ""),
+            target_url=target_url,
+            vulnerability_type=analysis.get("vulnerability_type", "unknown"),
+            subcategory=analysis.get("subcategory"),
+            technology=analysis.get("technology"),
+            source_code=source_code_context,
+            analysis=analysis_context,
+            additional_config=analysis.get("additional_config"),
+        )
+
     async def _handle_generate_exploit(self, message: Message) -> ResponseMessage:
         """Handle exploit generation request."""
         cve_id = message.payload.get("cve_id")
@@ -505,22 +593,145 @@ class GeneratorAgent(BaseAgent):
             # Determine vulnerability type
             vuln_type = analysis.get("vulnerability_type", "").lower()
 
-            # Generate exploit
-            if "sqli" in vuln_type or "sql injection" in vuln_type:
-                exploit = self._generate_sqli_exploit(cve_id, analysis, target_url)
-            elif "xss" in vuln_type or "cross-site scripting" in vuln_type:
-                exploit = self._generate_xss_exploit(cve_id, analysis, target_url)
-            elif "rce" in vuln_type or "remote code execution" in vuln_type:
-                exploit = self._generate_rce_exploit(cve_id, analysis, target_url)
-            elif "directory traversal" in vuln_type or "path traversal" in vuln_type:
-                exploit = self._generate_directory_traversal_exploit(cve_id, analysis, target_url)
-            elif "ssrf" in vuln_type or "server-side request forgery" in vuln_type:
-                exploit = self._generate_ssrf_exploit(cve_id, analysis, target_url)
-            elif "deserialization" in vuln_type or "unsafe deserialization" in vuln_type:
-                exploit = self._generate_deserialization_exploit(cve_id, analysis, target_url)
-            else:
-                # Use LLM for other types
-                exploit = await self._generate_with_llm(cve_id, analysis, target_url)
+            # Convert analysis to structured context for specialized generators
+            context = self._convert_analysis_to_context(cve_id, analysis, target_url)
+
+            # Route to specialized LLM-powered generators
+            self.logger.info("routing_to_specialized_generator", vuln_type=vuln_type, cve_id=cve_id)
+
+            exploit = None
+            try:
+                # Extract common parameters for specialized generators
+                description = context.description or analysis.get("vulnerability_description", "")
+                parameter = analysis.get("vulnerable_parameter", "id")
+                source_code_context = context.source_code
+
+                if "sqli" in vuln_type or "sql injection" in vuln_type:
+                    database = analysis.get("database_type", "mysql")
+                    exploit = create_llm_sqli_exploit(
+                        cve_id=cve_id,
+                        target_url=target_url,
+                        description=description,
+                        parameter=parameter,
+                        database=database,
+                        use_llm=True,
+                        source_code=source_code_context,
+                    )
+                elif "xss" in vuln_type or "cross-site scripting" in vuln_type:
+                    xss_type = analysis.get("xss_type", "reflected")
+                    exploit = create_llm_xss_exploit(
+                        cve_id=cve_id,
+                        target_url=target_url,
+                        description=description,
+                        parameter=parameter,
+                        xss_type=xss_type,
+                        use_llm=True,
+                        source_code=source_code_context,
+                    )
+                elif "rce" in vuln_type or "remote code execution" in vuln_type or "command injection" in vuln_type:
+                    os_type = analysis.get("os_type", "linux")
+                    exploit = create_llm_cmdi_exploit(
+                        cve_id=cve_id,
+                        target_url=target_url,
+                        description=description,
+                        parameter=parameter,
+                        os_type=os_type,
+                        use_llm=True,
+                        source_code=source_code_context,
+                    )
+                elif "directory traversal" in vuln_type or "path traversal" in vuln_type:
+                    os_type = analysis.get("os_type", "linux")
+                    exploit = create_llm_path_traversal_exploit(
+                        cve_id=cve_id,
+                        target_url=target_url,
+                        description=description,
+                        parameter=parameter,
+                        os_type=os_type,
+                        use_llm=True,
+                        source_code=source_code_context,
+                    )
+                elif "ssrf" in vuln_type or "server-side request forgery" in vuln_type:
+                    ssrf_type = analysis.get("ssrf_type", "basic")
+                    exploit = create_llm_ssrf_exploit(
+                        cve_id=cve_id,
+                        target_url=target_url,
+                        description=description,
+                        parameter=parameter,
+                        ssrf_type=ssrf_type,
+                        use_llm=True,
+                        source_code=source_code_context,
+                    )
+                elif "deserialization" in vuln_type:
+                    language = analysis.get("language", "python")
+                    command = analysis.get("command", "id")
+                    exploit = create_llm_deserialization_exploit(
+                        cve_id=cve_id,
+                        target_url=target_url,
+                        description=description,
+                        parameter=parameter,
+                        language=language,
+                        command=command,
+                        use_llm=True,
+                        source_code=source_code_context,
+                    )
+                elif "auth" in vuln_type or "bypass" in vuln_type or "authorization" in vuln_type:
+                    bypass_type = analysis.get("bypass_type", "sqli")
+                    target_user = analysis.get("target_user", "admin")
+                    exploit = create_llm_auth_bypass_exploit(
+                        cve_id=cve_id,
+                        target_url=target_url,
+                        description=description,
+                        bypass_type=bypass_type,
+                        target_user=target_user,
+                        use_llm=True,
+                        source_code=source_code_context,
+                    )
+                else:
+                    # Unknown type - try general LLM or fallback to old template method
+                    self.logger.warning("unknown_vuln_type_using_generic_llm", vuln_type=vuln_type)
+                    exploit = await self._generate_with_llm(cve_id, analysis, target_url)
+
+                # Specialized generators return structured results
+                # Convert to format expected by orchestrator if needed
+                if exploit and not isinstance(exploit, dict):
+                    self.logger.error("specialized_generator_invalid_return", type=type(exploit))
+                    exploit = None
+
+                # Check for success from specialized generators
+                if exploit and exploit.get("success") is False:
+                    self.logger.warning(
+                        "specialized_generator_failed",
+                        vuln_type=vuln_type,
+                        error=exploit.get("error"),
+                    )
+                    exploit = None
+
+            except Exception as e:
+                self.logger.error(
+                    "specialized_generator_exception",
+                    vuln_type=vuln_type,
+                    error=str(e),
+                )
+                exploit = None
+
+            # Fallback to old template-based methods if specialized generator failed
+            if exploit is None:
+                self.logger.info("falling_back_to_template_based_generation", vuln_type=vuln_type)
+                if "sqli" in vuln_type or "sql injection" in vuln_type:
+                    exploit = self._generate_sqli_exploit(cve_id, analysis, target_url)
+                elif "xss" in vuln_type or "cross-site scripting" in vuln_type:
+                    exploit = self._generate_xss_exploit(cve_id, analysis, target_url)
+                elif "rce" in vuln_type or "remote code execution" in vuln_type:
+                    exploit = self._generate_rce_exploit(cve_id, analysis, target_url)
+                elif "directory traversal" in vuln_type or "path traversal" in vuln_type:
+                    exploit = self._generate_directory_traversal_exploit(cve_id, analysis, target_url)
+                elif "ssrf" in vuln_type or "server-side request forgery" in vuln_type:
+                    exploit = self._generate_ssrf_exploit(cve_id, analysis, target_url)
+                elif "deserialization" in vuln_type or "unsafe deserialization" in vuln_type:
+                    exploit = self._generate_deserialization_exploit(cve_id, analysis, target_url)
+                else:
+                    # Use LLM for other types
+                    exploit = await self._generate_with_llm(cve_id, analysis, target_url)
 
             self.logger.info(
                 "exploit_generated",
@@ -546,41 +757,305 @@ class GeneratorAgent(BaseAgent):
             )
 
     async def _handle_refine_exploit(self, message: Message) -> ResponseMessage:
-        """Handle exploit refinement request."""
+        """Handle exploit refinement using IterativeExploitGenerator with vulnerability-type awareness."""
         cve_id = message.payload.get("cve_id")
-        exploit_code = message.payload.get("exploit_code")
-        feedback = message.payload.get("feedback")
+        workflow_id = message.payload.get("workflow_id")
+        previous_exploit = message.payload.get("previous_exploit")
+        validation_feedback = message.payload.get("validation_feedback", {})
+        iteration = message.payload.get("iteration", 1)
+        attempt_history = message.payload.get("attempt_history", [])
+        analysis = message.payload.get("analysis", {})  # Get original analysis for context
+        target_url = message.payload.get("target_url", "")
 
-        if not all([cve_id, exploit_code, feedback]):
-            raise GenerationException("cve_id, exploit_code, and feedback are required")
+        if not previous_exploit:
+            raise GenerationException("previous_exploit is required for refinement")
 
-        self.logger.info("refining_exploit", cve_id=cve_id)
+        exploit_code = previous_exploit.get("code", "")
+        vulnerability_type = previous_exploit.get("type", "unknown")
+
+        self.logger.info(
+            "refining_exploit_with_feedback_loop",
+            cve_id=cve_id,
+            vuln_type=vulnerability_type,
+            iteration=iteration,
+            history_length=len(attempt_history),
+            workflow_id=workflow_id,
+        )
 
         try:
-            # Refine with LLM
-            refined_exploit = await self._refine_with_llm(
-                cve_id,
-                exploit_code,
-                feedback,
-            )
+            # Use feedback loop components for vulnerability-aware refinement
+            if self.failure_analyzer:
+                # Convert to ExecutionFeedback model
+                exec_feedback = ExecutionFeedback(
+                    exit_code=validation_feedback.get("evidence", {}).get("exit_code", -1),
+                    stdout=validation_feedback.get("logs", ""),
+                    stderr=validation_feedback.get("evidence", {}).get("stderr", ""),
+                    execution_time=validation_feedback.get("execution_time", 0),
+                    success=validation_feedback.get("success", False),
+                    success_indicators_found=validation_feedback.get("success_indicators", {}).get("keywords_found", []),
+                    expected_indicators=["SUCCESS", "SUCCESSFUL", "EXPLOITED", "root:x:0:0"],
+                    attempt_number=iteration,
+                )
 
-            self.logger.info("exploit_refined", cve_id=cve_id)
+                # Use FailureAnalyzer for root cause analysis
+                failure_analysis = self.failure_analyzer.analyze(exec_feedback)
+
+                self.logger.info(
+                    "failure_analyzed",
+                    error_type=failure_analysis.error_type.value,
+                    confidence=failure_analysis.confidence,
+                    retry_recommended=failure_analysis.retry_recommended,
+                )
+
+                # Build vulnerability-specific refinement prompt using FeedbackPromptBuilder
+                from src.agents.specialized_exploits.feedback_loop.prompt_builder import FeedbackPromptBuilder
+                from src.agents.specialized_exploits.feedback_loop.models import AttemptSummary
+
+                # Get or create workflow-scoped technique tracker (maintains state across refinements)
+                if workflow_id not in self.workflow_technique_trackers:
+                    self.workflow_technique_trackers[workflow_id] = TechniqueTracker()
+                    self.logger.info("created_technique_tracker", workflow_id=workflow_id)
+                technique_tracker = self.workflow_technique_trackers[workflow_id]
+
+                # Build attempt summary for technique tracking
+                attempt_summary = AttemptSummary(
+                    attempt_number=iteration,
+                    exploit_code=exploit_code,
+                    feedback=exec_feedback,
+                    failure_analysis=failure_analysis,
+                    techniques_used=self._extract_techniques_from_code(exploit_code, vulnerability_type),
+                    improvement_score=self._calculate_feedback_score(exec_feedback),
+                )
+
+                # Add this attempt to the tracker to avoid repeating failed techniques
+                technique_tracker.add_attempt(
+                    exploit_code=exploit_code,
+                    vulnerability_type=vulnerability_type,
+                    attempt_number=iteration,
+                    success=False,
+                )
+
+                # Use prompt builder with vulnerability-type awareness
+                config = FeedbackLoopConfig(vulnerability_type=vulnerability_type)
+                prompt_builder = FeedbackPromptBuilder(config, technique_tracker)
+
+                # Build context-aware refinement prompt
+                refinement_prompt = prompt_builder.build_refinement_prompt(
+                    vulnerability_type=vulnerability_type,
+                    current_exploit=exploit_code,
+                    feedback=exec_feedback,
+                    failure_analysis=failure_analysis,
+                    attempt_history=[attempt_summary] + attempt_history,
+                    source_code=analysis.get("code_snippet"),
+                    analysis_context=analysis.get("exploit_strategy"),
+                )
+
+                # Call LLM with vulnerability-specific guidance
+                refined_code = await self._call_llm_for_refinement(refinement_prompt)
+
+                refined_exploit = {
+                    "code": refined_code,
+                    "language": previous_exploit.get("language", "python"),
+                    "type": vulnerability_type,
+                    "notes": f"Refined using vulnerability-aware feedback (attempt {iteration}, {failure_analysis.error_type.value})",
+                    "refinement_type": failure_analysis.error_type.value,
+                    "generation_method": "iterative_feedback",
+                }
+            else:
+                # Fallback to basic structured refinement
+                self.logger.warning("no_failure_analyzer_using_fallback")
+                refined_exploit = await self._refine_with_structured_feedback(
+                    cve_id,
+                    exploit_code,
+                    validation_feedback,
+                    attempt_history,
+                )
 
             return message.create_response(
                 self.agent_id,
                 {
                     "cve_id": cve_id,
+                    "workflow_id": workflow_id,
                     "exploit": refined_exploit,
+                    "iteration": iteration,
                 },
             )
-
         except Exception as e:
             self.logger.error("refinement_failed", error=str(e), cve_id=cve_id)
             return message.create_response(
                 self.agent_id,
-                {"cve_id": cve_id},
+                {"cve_id": cve_id, "workflow_id": workflow_id},
                 error={"message": str(e), "type": type(e).__name__},
             )
+
+    def _extract_techniques_from_code(self, code: str, vuln_type: str) -> List[str]:
+        """Extract techniques used in exploit code for tracking."""
+        techniques = []
+
+        # Vulnerability-specific technique detection
+        if vuln_type == "sql_injection":
+            if "UNION" in code.upper():
+                techniques.append("union_based")
+            if "SLEEP" in code.upper() or "pg_sleep" in code or "WAITFOR DELAY" in code.upper():
+                techniques.append("time_based_blind")
+            if "extractvalue" in code.lower() or "updatexml" in code.lower():
+                techniques.append("error_based")
+        elif vuln_type == "xss":
+            if "<script>" in code.lower():
+                techniques.append("script_tag")
+            if "onerror" in code.lower() or "onload" in code.lower():
+                techniques.append("event_handler")
+            if "<svg" in code.lower():
+                techniques.append("svg_payload")
+        elif vuln_type == "command_injection":
+            if ";" in code or "&&" in code or "||" in code:
+                techniques.append("command_chaining")
+            if "`" in code or "$(" in code:
+                techniques.append("command_substitution")
+
+        return techniques
+
+    def _calculate_feedback_score(self, feedback: ExecutionFeedback) -> float:
+        """Calculate improvement score from execution feedback."""
+        score = 0.0
+
+        if feedback.success:
+            return 1.0
+
+        # Partial credit for progress indicators
+        if feedback.exit_code == 0:
+            score += 0.3
+
+        if feedback.success_indicators_found:
+            score += min(0.4, len(feedback.success_indicators_found) * 0.1)
+
+        # Penalize errors
+        if "error" in feedback.stdout.lower() or "exception" in feedback.stdout.lower():
+            score -= 0.2
+
+        return max(0.0, min(1.0, score))
+
+    async def _call_llm_for_refinement(self, prompt: str) -> str:
+        """Call LLM with refinement prompt."""
+        if not self.llm_client:
+            raise GenerationException("LLM client not available for refinement")
+
+        from langchain_core.prompts import ChatPromptTemplate
+
+        chat_prompt = ChatPromptTemplate.from_messages([
+            ("system", "You are an expert exploit developer refining code based on execution feedback."),
+            ("user", prompt),
+        ])
+
+        chain = chat_prompt | self.llm_client
+
+        result = await chain.ainvoke({})
+        content = result.content if hasattr(result, 'content') else str(result)
+
+        return content
+
+    async def _refine_with_structured_feedback(
+        self,
+        cve_id: str,
+        exploit_code: str,
+        validation_feedback: dict,
+        attempt_history: list,
+    ) -> dict:
+        """Refine exploit using structured feedback (fallback method)."""
+        if not self.llm_client:
+            self.logger.error("no_llm_cannot_refine", cve_id=cve_id)
+            return {
+                "code": exploit_code,
+                "notes": "Refinement requires LLM (unavailable)",
+            }
+
+        from langchain_core.prompts import ChatPromptTemplate
+
+        # Build context from attempt history
+        history_context = "First attempt" if not attempt_history else "\n".join([
+            f"**Attempt {i+1}**: {attempt.get('error_type', 'unknown')} - "
+            f"{attempt.get('error_message', 'no details')[:150]}"
+            for i, attempt in enumerate(attempt_history[-3:])
+        ])
+
+        # Extract feedback details
+        success = validation_feedback.get("success", False)
+        logs = validation_feedback.get("logs", "No logs available")
+        evidence = validation_feedback.get("evidence", {})
+        exit_code = evidence.get("exit_code", -1)
+
+        prompt = ChatPromptTemplate.from_messages([
+            ("system", """You are an expert exploit developer refining code based on execution feedback.
+Focus on fixing specific errors and learning from previous attempts."""),
+            ("user", """## Current Exploit Code
+```python
+{exploit_code}
+```
+
+## Validation Feedback
+**Success**: {success}
+**Exit Code**: {exit_code}
+**Logs** (last 1000 chars):
+```
+{logs}
+```
+
+## Previous Attempts
+{history}
+
+## Task
+Refine the exploit to fix the issues identified in the validation feedback.
+DO NOT repeat approaches that failed in previous attempts.
+
+Generate the COMPLETE refined exploit code. Return ONLY the code, no explanations."""),
+        ])
+
+        chain = prompt | self.llm_client
+
+        try:
+            result = await chain.ainvoke({
+                "exploit_code": exploit_code[:3000],
+                "success": success,
+                "exit_code": exit_code,
+                "logs": logs[-1000:] if logs else "No output",
+                "history": history_context,
+            })
+
+            content = result.content if hasattr(result, 'content') else str(result)
+
+            self.logger.info(
+                "structured_refinement_completed",
+                cve_id=cve_id,
+            )
+
+            return {
+                "code": content,
+                "language": "python",
+                "notes": f"Refined using structured feedback",
+                "refinement_type": "structured_feedback",
+            }
+        except Exception as e:
+            self.logger.error("structured_refinement_failed", error=str(e), cve_id=cve_id)
+            # Return original code on error
+            return {
+                "code": exploit_code,
+                "notes": f"Refinement failed: {e}",
+            }
+
+    def cleanup_workflow_state(self, workflow_id: str) -> None:
+        """
+        Clean up workflow-specific state after workflow completion.
+
+        This removes the technique tracker for the completed workflow to free memory.
+        Should be called by the orchestrator when a workflow reaches a terminal state
+        (completed, failed, or cancelled).
+
+        Args:
+            workflow_id: The workflow ID to clean up
+        """
+        if workflow_id in self.workflow_technique_trackers:
+            del self.workflow_technique_trackers[workflow_id]
+            self.logger.info("cleaned_workflow_state", workflow_id=workflow_id)
 
     def _generate_sqli_exploit(
         self,

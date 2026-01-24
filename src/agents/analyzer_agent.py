@@ -82,6 +82,7 @@ class AnalyzerAgent(BaseAgent):
 
         self.settings = settings
         self.llm_client = None  # Will be initialized on start
+        self.vffinder = None  # VFFinder analyzer (initialized on start if enabled)
 
         self.logger = logger.bind(
             component="analyzer_agent",
@@ -171,6 +172,32 @@ class AnalyzerAgent(BaseAgent):
             self.logger.warning("llm_initialization_failed", error=str(e))
             self.llm_client = None
 
+        # Initialize VFFinder if enabled (ASE'24 research-backed analyzer)
+        if self.settings.analyzer.enable_vffinder:
+            try:
+                from src.agents.specialized_exploits import VFFinderAnalyzer
+
+                self.vffinder = VFFinderAnalyzer(
+                    llm_provider=self.settings.llm.primary_provider
+                )
+
+                self.logger.info(
+                    "vffinder_initialized",
+                    use_examples=self.settings.analyzer.vffinder_use_examples,
+                    use_callgraph=self.settings.analyzer.vffinder_use_callgraph,
+                    multi_file=self.settings.analyzer.vffinder_multi_file,
+                    message="VFFinder provides 25% accuracy improvement (ASE'24)"
+                )
+            except Exception as e:
+                self.logger.error(
+                    "vffinder_initialization_failed",
+                    error=str(e),
+                    message="Falling back to standard LLM analysis"
+                )
+                self.vffinder = None
+        else:
+            self.logger.info("vffinder_disabled", message="Using standard LLM analysis")
+
         # Start base agent
         await super().start()
 
@@ -207,6 +234,9 @@ class AnalyzerAgent(BaseAgent):
         """Handle vulnerability analysis request."""
         cve_data = message.payload.get("cve_data")
         workflow_id = message.payload.get("workflow_id")
+        source_code = message.payload.get("source_code")  # Optional source code
+        language = message.payload.get("language")  # Optional language
+        source_files = message.payload.get("source_files")  # Optional multi-file data
 
         if not cve_data:
             raise AnalysisException("cve_data is required")
@@ -217,17 +247,46 @@ class AnalyzerAgent(BaseAgent):
             "analyzing_vulnerability",
             cve_id=cve_id,
             workflow_id=workflow_id,
+            has_source_code=bool(source_code or source_files),
+            vffinder_enabled=self.vffinder is not None,
         )
 
         try:
-            # Perform analysis
-            analysis = await self._analyze_with_llm(cve_data)
+            # Use VFFinder if enabled and source code is available
+            if self.vffinder and (source_code or source_files):
+                self.logger.info(
+                    "using_vffinder_analyzer",
+                    cve_id=cve_id,
+                    multi_file=bool(source_files),
+                )
+                analysis = await self._analyze_with_vffinder(
+                    cve_data,
+                    source_code,
+                    language,
+                    source_files,
+                )
+            else:
+                # Fall back to standard LLM analysis
+                if not source_code and not source_files:
+                    self.logger.info(
+                        "using_llm_analysis",
+                        cve_id=cve_id,
+                        reason="no_source_code_available"
+                    )
+                else:
+                    self.logger.info(
+                        "using_llm_analysis",
+                        cve_id=cve_id,
+                        reason="vffinder_disabled"
+                    )
+                analysis = await self._analyze_with_llm(cve_data)
 
             self.logger.info(
                 "vulnerability_analyzed",
                 cve_id=cve_id,
                 vulnerability_type=analysis.vulnerability_type,
                 confidence=analysis.confidence_score,
+                analysis_method="vffinder" if self.vffinder and (source_code or source_files) else "llm",
             )
 
             return message.create_response(
@@ -328,6 +387,216 @@ class AnalyzerAgent(BaseAgent):
                 {"cve_id": cve_id},
                 error={"message": str(e), "type": type(e).__name__},
             )
+
+    async def _analyze_with_vffinder(
+        self,
+        cve_data: dict,
+        source_code: Optional[str] = None,
+        language: Optional[str] = None,
+        source_files: Optional[dict] = None,
+    ) -> AnalysisResult:
+        """
+        Analyze vulnerability using VFFinder (ASE'24 research approach).
+
+        VFFinder provides 25% accuracy improvement through:
+        - Few-shot learning with CVE examples (14.2% improvement)
+        - Call graph analysis with entity propagation (10.8% improvement)
+        - Function-level vulnerability identification
+
+        Args:
+            cve_data: CVE information dictionary
+            source_code: Optional single-file source code
+            language: Programming language of source code
+            source_files: Optional multi-file source code dict
+
+        Returns:
+            AnalysisResult with VFFinder-enhanced analysis
+        """
+        cve_id = cve_data.get("cve_id", "unknown")
+        description = cve_data.get("description", "")
+        vuln_type = cve_data.get("vulnerability_type")
+
+        self.logger.info(
+            "vffinder_analysis_starting",
+            cve_id=cve_id,
+            has_source=bool(source_code or source_files),
+            language=language,
+        )
+
+        try:
+            # Decide between single-file and multi-file analysis
+            if source_files and self.settings.analyzer.vffinder_multi_file:
+                # Multi-file analysis with call graph
+                self.logger.info(
+                    "vffinder_multi_file_analysis",
+                    cve_id=cve_id,
+                    file_count=len(source_files),
+                )
+                vf_result = self.vffinder.analyze_multi_file(
+                    cve_id=cve_id,
+                    description=description,
+                    source_files=source_files,
+                    vulnerability_type=vuln_type,
+                )
+            else:
+                # Single-file analysis
+                self.logger.info(
+                    "vffinder_single_file_analysis",
+                    cve_id=cve_id,
+                )
+                vf_result = self.vffinder.analyze(
+                    cve_id=cve_id,
+                    description=description,
+                    source_code=source_code,
+                    language=language,
+                    vulnerability_type=vuln_type,
+                )
+
+            # Log VFFinder-specific features used
+            self.logger.info(
+                "vffinder_features_used",
+                cve_id=cve_id,
+                examples_used=self.settings.analyzer.vffinder_use_examples,
+                callgraph_used=self.settings.analyzer.vffinder_use_callgraph and bool(source_files),
+                matched_functions=vf_result.get("matched_functions", []),
+                attack_vector=vf_result.get("attack_vector", "")[:100],
+                root_cause=vf_result.get("root_cause", "")[:100],
+            )
+
+            # Convert VFFinder result to AnalysisResult format
+            analysis_result = self._convert_vffinder_to_analysis_result(vf_result, cve_data)
+
+            self.logger.info(
+                "vffinder_analysis_complete",
+                cve_id=cve_id,
+                vulnerability_type=analysis_result.vulnerability_type,
+                confidence=analysis_result.confidence_score,
+                exploitable_functions=len(analysis_result.exploitable_functions),
+            )
+
+            return analysis_result
+
+        except Exception as e:
+            self.logger.error(
+                "vffinder_analysis_failed",
+                cve_id=cve_id,
+                error=str(e),
+                fallback="standard_llm_analysis"
+            )
+            # Fall back to standard LLM analysis
+            return await self._analyze_with_llm(cve_data)
+
+    def _convert_vffinder_to_analysis_result(
+        self,
+        vf_result: dict,
+        cve_data: dict,
+    ) -> AnalysisResult:
+        """
+        Convert VFFinder output format to AnalysisResult format.
+
+        VFFinder provides rich structured data including:
+        - attack_vector: How vulnerability is triggered
+        - root_cause: Underlying security issue
+        - impact: Exploitation consequence
+        - matched_functions: Specific vulnerable functions identified
+        - vulnerable_components: Affected components
+
+        Args:
+            vf_result: VFFinder analysis result dictionary
+            cve_data: Original CVE data
+
+        Returns:
+            AnalysisResult compatible with the rest of the pipeline
+        """
+        # Extract VFFinder-specific fields
+        attack_vector_str = vf_result.get("attack_vector", "")
+        root_cause_str = vf_result.get("root_cause", "")
+        impact_str = vf_result.get("impact", "")
+        matched_functions = vf_result.get("matched_functions", [])
+        vulnerable_components = vf_result.get("vulnerable_components", [])
+
+        # Build attack vectors from VFFinder data
+        attack_vectors = []
+
+        # Primary attack vector from VFFinder
+        if attack_vector_str:
+            attack_vectors.append(AttackVector(
+                vector_type="primary",
+                description=attack_vector_str,
+                entry_point=", ".join(matched_functions[:3]) if matched_functions else "unknown",
+                complexity="MEDIUM",  # Could be derived from confidence
+                prerequisites=[root_cause_str] if root_cause_str else [],
+            ))
+
+        # Additional vectors from VFFinder's attack_vectors field
+        for av in vf_result.get("attack_vectors", []):
+            if isinstance(av, dict):
+                attack_vectors.append(AttackVector(
+                    vector_type=av.get("type", "secondary"),
+                    description=av.get("description", ""),
+                    entry_point=av.get("entry_point", "unknown"),
+                    complexity=av.get("complexity", "MEDIUM"),
+                    prerequisites=av.get("prerequisites", []),
+                ))
+
+        # Build exploitable functions list
+        exploitable_functions = []
+        for func in matched_functions[:10]:  # Top 10 matched functions
+            # Extract function name from "function_name (score: X)" format
+            func_name = func.split("(")[0].strip() if "(" in func else func
+            exploitable_functions.append(func_name)
+
+        # Add vulnerable components as exploitable functions if no matches
+        if not exploitable_functions and vulnerable_components:
+            exploitable_functions = vulnerable_components[:5]
+
+        # Build input validation gaps from root cause analysis
+        input_validation_gaps = []
+        if root_cause_str:
+            input_validation_gaps.append(root_cause_str)
+
+        # Add from VFFinder's specific field
+        for gap in vf_result.get("input_validation_gaps", []):
+            if gap and gap not in input_validation_gaps:
+                input_validation_gaps.append(gap)
+
+        # Build exploit strategy from VFFinder's structured analysis
+        exploit_strategy_parts = []
+
+        if attack_vector_str:
+            exploit_strategy_parts.append(f"**Attack Vector**: {attack_vector_str}")
+
+        if root_cause_str:
+            exploit_strategy_parts.append(f"**Root Cause**: {root_cause_str}")
+
+        if impact_str:
+            exploit_strategy_parts.append(f"**Impact**: {impact_str}")
+
+        if matched_functions:
+            exploit_strategy_parts.append(
+                f"**Vulnerable Functions**: {', '.join(matched_functions[:5])}"
+            )
+
+        # Add VFFinder's exploit strategy if available
+        if vf_result.get("exploit_strategy"):
+            exploit_strategy_parts.append(f"\n**Strategy**:\n{vf_result['exploit_strategy']}")
+
+        exploit_strategy = "\n\n".join(exploit_strategy_parts) if exploit_strategy_parts else \
+                          vf_result.get("exploit_strategy", "Exploit strategy based on VFFinder analysis")
+
+        # Create AnalysisResult
+        return AnalysisResult(
+            vulnerability_type=vf_result.get("vulnerability_type", cve_data.get("vulnerability_type", "unknown")),
+            severity_assessment=vf_result.get("severity_assessment", cve_data.get("severity", "unknown")),
+            attack_vectors=attack_vectors,
+            exploitable_functions=exploitable_functions,
+            input_validation_gaps=input_validation_gaps,
+            authentication_bypass_possible="bypass" in root_cause_str.lower() or "authentication" in root_cause_str.lower(),
+            exploit_strategy=exploit_strategy,
+            code_analysis=f"VFFinder Analysis: {len(matched_functions)} functions matched, "
+                         f"confidence: {vf_result.get('confidence_score', 0):.2f}",
+            confidence_score=vf_result.get("confidence_score", 0.5),
+        )
 
     async def _analyze_with_llm(self, cve_data: dict) -> AnalysisResult:
         """Analyze vulnerability using LLM."""

@@ -278,6 +278,40 @@ class AutonomousPipeline:
             expected_agents=expected_agents,
         )
 
+    async def _check_validation_health(self) -> dict:
+        """Check if validation system is healthy."""
+        health = {
+            "validator_available": False,
+            "docker_available": False,
+            "network_configured": False,
+            "issues": [],
+        }
+
+        # Check validator agent exists
+        if self.validator:
+            health["validator_available"] = True
+
+            # Check Docker
+            try:
+                if self.validator.docker_client:
+                    self.validator.docker_client.ping()
+                    health["docker_available"] = True
+            except Exception as e:
+                health["issues"].append(f"Docker not accessible: {e}")
+        else:
+            health["issues"].append("ValidatorAgent not initialized")
+
+        # Check network configuration
+        from src.config.settings import settings
+        if settings.validation.network_mode in ["bridge", "host"]:
+            health["network_configured"] = True
+        else:
+            health["issues"].append(
+                f"Network mode '{settings.validation.network_mode}' may prevent exploitation"
+            )
+
+        return health
+
     async def run(self, cve_id: str, timeout: int = 600) -> dict:
         """
         Run the autonomous pipeline for a CVE.
@@ -296,6 +330,30 @@ class AutonomousPipeline:
         )
 
         start_time = datetime.now(timezone.utc)
+
+        # Check validation health before starting
+        if not self.skip_validation:
+            health = await self._check_validation_health()
+
+            self.logger.info("validation_health_check", **health)
+
+            if not health["validator_available"] or not health["docker_available"]:
+                self.logger.error("validation_system_unhealthy", issues=health["issues"])
+                print("\n❌ VALIDATION SYSTEM HEALTH CHECK FAILED:")
+                for issue in health["issues"]:
+                    print(f"  - {issue}")
+                print("\nRecommendations:")
+                print("  1. Ensure Docker is running: docker ps")
+                print("  2. Check ValidatorAgent logs")
+                print("  3. Verify settings.validation configuration")
+                print()
+
+                # If mandatory validation, fail early
+                from src.config.settings import settings
+                if settings.validation.mandatory_validation:
+                    print("Validation is mandatory. Exiting.\n")
+                    import sys
+                    sys.exit(1)
 
         try:
             # Start workflow
@@ -343,7 +401,7 @@ class AutonomousPipeline:
                 if not status:
                     raise Exception(f"Workflow {workflow_id} not found")
 
-                state = status.get("state")
+                state = status.get("current_state")
                 progress = status.get("progress", 0)
 
                 self.logger.info(

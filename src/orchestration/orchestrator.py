@@ -383,15 +383,26 @@ class Orchestrator(BaseAgent):
             await self._start_validation(state_machine)
 
         elif current_state == WorkflowState.VALIDATING:
-            state_machine.transition(
-                WorkflowTransition.VALIDATE_SUCCESS,
-                result=message.payload,
-            )
-            # Clear refinement attempts on successful validation
-            state_machine.context.metadata["refinement_attempts"] = 0
-            await self._store_workflow(state_machine.context)
-            # Continue to reporting
-            await self._start_reporting(state_machine)
+            validation_result = message.payload.get("validation_result", message.payload)
+
+            if validation_result.get("success"):
+                # Validation succeeded
+                state_machine.transition(
+                    WorkflowTransition.VALIDATE_SUCCESS,
+                    result=validation_result,
+                )
+                # Clear refinement attempts on successful validation
+                state_machine.context.metadata["refinement_attempts"] = 0
+                await self._store_workflow(state_machine.context)
+                await self._start_reporting(state_machine)
+            else:
+                # Validation failed - check for refinement
+                state_machine.transition(
+                    WorkflowTransition.VALIDATE_FAILURE,
+                    result=validation_result,
+                )
+                await self._store_workflow(state_machine.context)
+                await self._handle_validation_failure_with_refinement(state_machine, validation_result)
 
         elif current_state == WorkflowState.REPORTING:
             state_machine.transition(
@@ -399,6 +410,10 @@ class Orchestrator(BaseAgent):
                 result=message.payload,
             )
             await self._store_workflow(state_machine.context)
+
+            # Clean up workflow state in generator agent
+            await self._cleanup_workflow_state(state_machine.context.workflow_id)
+
             # Workflow complete
             self.logger.info(
                 "workflow_completed",
@@ -420,37 +435,6 @@ class Orchestrator(BaseAgent):
             state=current_state.value,
             error=error,
         )
-
-        # Special handling for validation failures with feedback loop
-        if current_state == WorkflowState.VALIDATING and self.enable_feedback_loop:
-            max_refinements = 3
-            refinement_attempts = state_machine.context.metadata.get("refinement_attempts", 0)
-
-            if refinement_attempts < max_refinements:
-                # Try to refine exploit based on validation feedback
-                validation_feedback = message.payload.get("feedback", error)
-
-                self.logger.info(
-                    "triggering_feedback_loop",
-                    workflow_id=state_machine.context.workflow_id,
-                    attempt=refinement_attempts + 1,
-                    max_attempts=max_refinements,
-                )
-
-                # Mark that we're awaiting refinement
-                state_machine.context.metadata["awaiting_refinement"] = True
-                await self._store_workflow(state_machine.context)
-
-                # Trigger exploit refinement
-                await self._refine_exploit(state_machine, validation_feedback)
-                return  # Don't transition to failure yet
-
-            else:
-                self.logger.warning(
-                    "max_refinement_attempts_reached",
-                    workflow_id=state_machine.context.workflow_id,
-                    attempts=refinement_attempts,
-                )
 
         # Determine failure transition
         failure_transitions = {
@@ -517,19 +501,56 @@ class Orchestrator(BaseAgent):
                 "references": scraping_result.get("references", []),
             }
 
+            # Extract source code from scraping result (if available)
+            source_code = scraping_result.get("source_code")
+            source_files = scraping_result.get("source_files")  # Multi-file support
+            language = scraping_result.get("language")
+
+            # Extract from GitHub advisory data if available
+            github_data = scraping_result.get("github_advisory_data", {})
+            if github_data and not source_code:
+                source_code = github_data.get("source_code")
+                source_files = github_data.get("source_files")
+                if not language:
+                    language = github_data.get("language")
+
             # Use first available analyzer
             analyzer = analyzer_agents[0]
+
+            # Build analysis request payload
+            analysis_payload = {
+                "workflow_id": workflow_id,
+                "cve_id": cve_id,
+                "cve_data": cve_data,
+            }
+
+            # Add source code if available (enables VFFinder)
+            if source_code:
+                analysis_payload["source_code"] = source_code
+                self.logger.info(
+                    "source_code_available_for_vffinder",
+                    cve_id=cve_id,
+                    code_length=len(source_code),
+                    language=language,
+                )
+
+            if source_files:
+                analysis_payload["source_files"] = source_files
+                self.logger.info(
+                    "multi_file_source_available_for_vffinder",
+                    cve_id=cve_id,
+                    file_count=len(source_files),
+                )
+
+            if language:
+                analysis_payload["language"] = language
 
             # Send analysis request
             request = create_request(
                 sender=self.agent_id,
                 recipient=analyzer.agent_id,
                 action=ActionType.ANALYZE_VULNERABILITY,
-                payload={
-                    "workflow_id": workflow_id,
-                    "cve_id": cve_id,
-                    "cve_data": cve_data,
-                },
+                payload=analysis_payload,
                 priority=Priority.HIGH,
             )
 
@@ -692,54 +713,75 @@ class Orchestrator(BaseAgent):
             await self._store_workflow(state_machine.context)
 
     async def _start_validation(self, state_machine: WorkflowStateMachine) -> None:
-        """Start validation phase with ValidatorAgent."""
+        """Start validation phase (mandatory unless explicitly disabled)."""
         try:
-            # Note: State should already be VALIDATING from previous GENERATE_SUCCESS transition
-            # Get data from previous phases
             generation_result = state_machine.context.generation_result or {}
             cve_id = state_machine.context.cve_id
-
+            workflow_id = state_machine.context.workflow_id
             exploit_data = generation_result.get("exploit", {})
-
-            self.logger.info(
-                "starting_validation",
-                cve_id=cve_id,
-                has_exploit=bool(exploit_data.get("code")),
-            )
 
             # Find validator agents
             validator_agents = await self.agent_registry.find_agent_by_capability(
                 ActionType.VALIDATE_EXPLOIT.value
             )
 
+            # Check if validation is mandatory
+            from src.config.settings import settings
+            mandatory_validation = settings.validation.mandatory_validation
+
             if not validator_agents:
-                self.logger.warning("no_validator_agents_found")
-                # Skip validation - transition to success and continue to reporting
-                state_machine.transition(
-                    WorkflowTransition.VALIDATE_SUCCESS,
-                    result={
-                        "success": False,
-                        "skipped": True,
-                        "reason": "No validator agents available",
-                    },
-                )
-                await self._store_workflow(state_machine.context)
-                # Continue to reporting since validation was skipped
-                await self._start_reporting(state_machine)
-                return
+                error_msg = "No validator agents available"
+                self.logger.error("no_validator_agents_found", mandatory=mandatory_validation)
+
+                if mandatory_validation:
+                    # FAIL workflow - don't skip silently
+                    state_machine.transition(
+                        WorkflowTransition.VALIDATE_FAILURE,
+                        error={
+                            "message": error_msg,
+                            "type": "ValidatorNotAvailable",
+                            "recoverable": False,
+                            "suggestion": "Ensure ValidatorAgent is started and Docker is accessible"
+                        },
+                    )
+                    await self._store_workflow(state_machine.context)
+                    return
+                else:
+                    # Only skip if explicitly allowed
+                    self.logger.warning("validation_skipped_not_mandatory")
+                    state_machine.transition(
+                        WorkflowTransition.VALIDATE_SUCCESS,
+                        result={
+                            "success": False,
+                            "skipped": True,
+                            "reason": error_msg,
+                            "validation_status": "skipped",
+                            "evidence": {"skipped": True, "reason": error_msg},
+                            "logs": f"Validation skipped: {error_msg}",
+                        },
+                    )
+                    await self._store_workflow(state_machine.context)
+                    await self._start_reporting(state_machine)
+                    return
 
             # Use first available validator
             validator = validator_agents[0]
 
-            # Send validation request
+            # Get vulnerability type from analysis
+            analysis_result = state_machine.context.analysis_result or {}
+            vuln_type = analysis_result.get("vulnerability_type", "unknown")
+
+            # Send validation request with vuln_type
             request = create_request(
                 sender=self.agent_id,
                 recipient=validator.agent_id,
                 action=ActionType.VALIDATE_EXPLOIT,
                 payload={
-                    "workflow_id": state_machine.context.workflow_id,
+                    "workflow_id": workflow_id,
                     "cve_id": cve_id,
                     "exploit": exploit_data,
+                    "vuln_type": vuln_type,
+                    "target_url": state_machine.context.metadata.get("target_url"),
                 },
                 priority=Priority.HIGH,
             )
@@ -749,19 +791,200 @@ class Orchestrator(BaseAgent):
             self.logger.info(
                 "validation_request_sent",
                 validator=validator.agent_id,
-                workflow_id=state_machine.context.workflow_id,
+                vuln_type=vuln_type,
             )
-
-            # Note: Response will be handled by _handle_response
-            # Don't transition here - wait for validator response
 
         except Exception as e:
             self.logger.error("validation_failed", error=str(e))
             state_machine.transition(
                 WorkflowTransition.VALIDATE_FAILURE,
-                error={"message": str(e)},
+                error={"message": str(e), "type": type(e).__name__}
             )
             await self._store_workflow(state_machine.context)
+
+    async def _handle_validation_failure_with_refinement(
+        self, state_machine: WorkflowStateMachine, validation_result: dict
+    ) -> None:
+        """Handle validation failure with intelligent refinement loop."""
+
+        # Check if refinement enabled
+        if not self.settings.validation.enable_auto_refinement:
+            self.logger.info("auto_refinement_disabled_proceeding_to_report")
+            await self._start_reporting(state_machine)
+            return
+
+        # Get current iteration
+        iteration = state_machine.context.metadata.get("refinement_iteration", 0)
+        max_iterations = self.settings.validation.max_refinement_iterations
+
+        if iteration >= max_iterations:
+            self.logger.warning(
+                "max_refinement_iterations_reached",
+                iterations=iteration,
+                max=max_iterations,
+                workflow_id=state_machine.context.workflow_id,
+            )
+            await self._start_reporting(state_machine)
+            return
+
+        # Calculate improvement score for plateau detection
+        improvement_scores = state_machine.context.metadata.get("improvement_scores", [])
+        current_score = self._calculate_validation_score(validation_result)
+        improvement_scores.append(current_score)
+        state_machine.context.metadata["improvement_scores"] = improvement_scores
+
+        # Check for plateau (no improvement in last 3 iterations)
+        if len(improvement_scores) >= 3:
+            recent_scores = improvement_scores[-3:]
+            variance = max(recent_scores) - min(recent_scores)
+            min_improvement = self.settings.validation.get("feedback_min_improvement", 0.1)
+
+            if variance < min_improvement:
+                self.logger.info(
+                    "plateau_detected_stopping_refinement",
+                    scores=recent_scores,
+                    variance=variance,
+                    threshold=min_improvement,
+                )
+                await self._start_reporting(state_machine)
+                return
+
+        # Increment iteration counter
+        iteration += 1
+        state_machine.context.metadata["refinement_iteration"] = iteration
+
+        # Build attempt summary for history
+        attempt_summary = {
+            "attempt_number": iteration - 1,
+            "error_type": self._classify_error_type(validation_result),
+            "error_message": validation_result.get("logs", "")[:200],
+            "success": validation_result.get("success", False),
+            "execution_time": validation_result.get("execution_time", 0),
+            "score": current_score,
+        }
+
+        # Store in refinement history
+        refinement_history = state_machine.context.metadata.get("refinement_history", [])
+        refinement_history.append(attempt_summary)
+        state_machine.context.metadata["refinement_history"] = refinement_history
+
+        self.logger.info(
+            "starting_intelligent_refinement",
+            iteration=iteration,
+            max=max_iterations,
+            current_score=current_score,
+            history_length=len(refinement_history),
+        )
+
+        # Find generator agent
+        generator_agents = await self.agent_registry.find_agent_by_capability(
+            ActionType.REFINE_EXPLOIT.value
+        )
+
+        if not generator_agents:
+            self.logger.error("no_generator_for_refinement")
+            await self._start_reporting(state_machine)
+            return
+
+        generator = generator_agents[0]
+
+        # Build structured refinement request with analysis context and vulnerability type
+        request = create_request(
+            sender=self.agent_id,
+            recipient=generator.agent_id,
+            action=ActionType.REFINE_EXPLOIT,
+            payload={
+                "workflow_id": state_machine.context.workflow_id,
+                "cve_id": state_machine.context.cve_id,
+                "previous_exploit": state_machine.context.generation_result.get("exploit"),
+                "validation_feedback": {
+                    "success": validation_result.get("success", False),
+                    "evidence": validation_result.get("evidence", {}),
+                    "success_indicators": validation_result.get("success_indicators", {}),
+                    "logs": validation_result.get("logs", ""),
+                    "execution_time": validation_result.get("execution_time", 0),
+                },
+                "iteration": iteration,
+                "attempt_history": refinement_history,
+                # CRITICAL: Pass analysis context for vulnerability-aware refinement
+                "analysis": state_machine.context.analysis_result,  # Original analysis from AnalyzerAgent
+                "target_url": state_machine.context.metadata.get("target_url"),
+            },
+            priority=Priority.HIGH,
+        )
+
+        # Transition to refining state
+        state_machine.transition(WorkflowTransition.RETRY)
+
+        await self.message_broker.send_message(request)
+        await self._store_workflow(state_machine.context)
+
+    def _calculate_validation_score(self, validation_result: dict) -> float:
+        """Calculate validation quality score (0.0 to 1.0) for plateau detection."""
+        score = 0.0
+
+        success_indicators = validation_result.get("success_indicators", {})
+        evidence = validation_result.get("evidence", {})
+
+        # Exit code (0.25 weight)
+        if success_indicators.get("exit_code_zero"):
+            score += 0.25
+
+        # Success keywords found (0.35 weight)
+        keywords = success_indicators.get("keywords_found", [])
+        if keywords:
+            score += min(0.35, len(keywords) * 0.1)
+
+        # Low error count (0.20 weight)
+        errors = success_indicators.get("errors_found", [])
+        if len(errors) == 0:
+            score += 0.20
+        elif len(errors) < 3:
+            score += 0.20 * (1 - len(errors) / 3)
+
+        # Evidence quality (0.20 weight)
+        evidence_fields = ["http_status", "response_time", "content_length"]
+        evidence_count = sum(1 for field in evidence_fields if evidence.get(field))
+        score += min(0.20, evidence_count * 0.07)
+
+        return min(1.0, score)
+
+    def _classify_error_type(self, validation_result: dict) -> str:
+        """Classify validation error type for history tracking."""
+        logs = validation_result.get("logs", "").lower()
+        evidence = validation_result.get("evidence", {})
+        exit_code = evidence.get("exit_code", -1)
+
+        # Syntax errors
+        if "syntaxerror" in logs or "invalid syntax" in logs:
+            return "syntax_error"
+
+        # Import/dependency errors
+        if "importerror" in logs or "modulenotfound" in logs or "no module named" in logs:
+            return "import_error"
+
+        # Network/connection errors
+        if "connection refused" in logs or "connection error" in logs or "failed to establish" in logs:
+            return "network_error"
+
+        # Timeout errors
+        if "timeout" in logs or "timed out" in logs:
+            return "timeout_error"
+
+        # Authentication/authorization errors
+        if "unauthorized" in logs or "forbidden" in logs or "401" in logs or "403" in logs:
+            return "auth_error"
+
+        # Target-related errors
+        if "target" in logs and ("unreachable" in logs or "not found" in logs):
+            return "target_error"
+
+        # Logic errors (ran but didn't achieve goal)
+        if exit_code == 0:
+            return "logic_error"
+
+        # Generic runtime error
+        return "runtime_error"
 
     async def _start_reporting(self, state_machine: WorkflowStateMachine) -> None:
         """Start reporting phase with ReportingAgent."""
@@ -831,6 +1054,10 @@ class Orchestrator(BaseAgent):
                     },
                 )
                 await self._store_workflow(state_machine.context)
+
+                # Clean up workflow state in generator agent
+                await self._cleanup_workflow_state(state_machine.context.workflow_id)
+
                 # Workflow completes here
                 return
 
@@ -886,6 +1113,39 @@ class Orchestrator(BaseAgent):
             )
         except Exception as e:
             self.logger.error("store_workflow_failed", error=str(e))
+
+    async def _cleanup_workflow_state(self, workflow_id: str) -> None:
+        """
+        Clean up workflow-specific state in agents after workflow completion.
+
+        Calls cleanup methods on agents to free memory associated with completed workflows.
+        This is important for long-running systems to prevent memory leaks.
+        """
+        try:
+            # Find generator agents and clean up their workflow state
+            generator_agents = await self.agent_registry.find_agent_by_capability(
+                ActionType.GENERATE_EXPLOIT.value
+            )
+
+            for generator in generator_agents:
+                # Check if agent has cleanup method
+                if hasattr(generator, 'cleanup_workflow_state'):
+                    try:
+                        generator.cleanup_workflow_state(workflow_id)
+                        self.logger.debug(
+                            "cleaned_generator_workflow_state",
+                            workflow_id=workflow_id,
+                            agent_id=generator.agent_id,
+                        )
+                    except Exception as e:
+                        self.logger.warning(
+                            "generator_cleanup_failed",
+                            workflow_id=workflow_id,
+                            agent_id=generator.agent_id,
+                            error=str(e),
+                        )
+        except Exception as e:
+            self.logger.error("workflow_cleanup_failed", workflow_id=workflow_id, error=str(e))
 
     async def _load_workflow(self, workflow_id: str) -> Optional[WorkflowContext]:
         """Load workflow context from Redis."""
