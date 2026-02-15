@@ -327,6 +327,11 @@ class ReportingAgent(BaseAgent):
 ### Validation Status
 
 **Success**: {validation.get("success", False)}
+**Validation Mode**: {validation.get("validation_status", "Unknown")}
+{f"**Success Score**: {validation.get('success_score', 'N/A')}" if validation.get('success_score') else ""}
+{f"**Refinement Iteration**: {validation.get('iteration', 1)}" if validation.get('iteration') else ""}
+
+{self._format_validation_skipped_warning(validation) if validation.get("skipped") else ""}
 
 ### Success Indicators
 
@@ -334,21 +339,27 @@ class ReportingAgent(BaseAgent):
 {json.dumps(validation.get("success_indicators", {}), indent=2)}
 ```
 
-### Evidence
+### Evidence Collected
 
 ```json
 {json.dumps(validation.get("evidence", {}), indent=2)}
 ```
 
+{self._format_enhanced_evidence(validation.get("enhanced_evidence", {})) if validation.get("enhanced_evidence") else ""}
+
+{self._format_monitoring_data(validation.get("monitoring", {})) if validation.get("monitoring") else ""}
+
 ### Execution Logs
 
 ```
-{validation.get("logs", "No logs available")[:2000]}
+{validation.get("logs", "No logs available")[:3000]}
 ```
+
+{self._format_post_validation_analysis(validation.get("post_validation_analysis", {})) if validation.get("post_validation_analysis") else ""}
 
 ### Execution Time
 
-{workflow_data.get("execution_time", "N/A")} seconds
+{validation.get("execution_time", workflow_data.get("execution_time", "N/A"))} seconds
 
 ---
 
@@ -509,3 +520,93 @@ This report was generated automatically by the PoC Generator system for security
                 formatted.append(f"{i}. {ref}")
 
         return "\n".join(formatted)
+
+    def _format_validation_skipped_warning(self, validation: dict) -> str:
+        """Format warning when validation is skipped."""
+        reason = validation.get("reason", "Unknown reason")
+        return f"""
+> **WARNING**: Validation was skipped!
+> **Reason**: {reason}
+> **Impact**: Exploit effectiveness has not been verified
+"""
+
+    def _format_enhanced_evidence(self, enhanced: dict) -> str:
+        """Format enhanced evidence section."""
+        if not enhanced:
+            return ""
+
+        indicators = enhanced.get("suspicious_indicators", [])
+        indicators_text = "\n".join([f"- {ind}" for ind in indicators]) if indicators else "- None"
+
+        return f"""
+### Enhanced Evidence Analysis
+
+- **Network Activity Detected**: {enhanced.get("network_activity_detected", False)}
+- **Filesystem Modified**: {enhanced.get("filesystem_modified", False)}
+- **New Processes Spawned**: {enhanced.get("new_processes_spawned", False)}
+
+**Suspicious Indicators**:
+{indicators_text}
+"""
+
+    def _format_monitoring_data(self, monitoring: dict) -> str:
+        """Format monitoring data section."""
+        if not monitoring:
+            return ""
+
+        sections = []
+
+        # Network traffic
+        network = monitoring.get("network_traffic", {})
+        if network and network.get("captured"):
+            sections.append(f"""
+#### Network Traffic Capture
+
+- **Packets Captured**: {network.get('packet_count', 0)}
+- **File Size**: {network.get('file_size_bytes', 0)} bytes
+""")
+
+        # Filesystem changes
+        fs = monitoring.get("filesystem_changes", {})
+        if fs and fs.get("total_changes", 0) > 0:
+            new_files = fs.get("new_files", [])[:5]
+            modified = fs.get("modified_files", [])[:5]
+            sections.append(f"""
+#### Filesystem Changes
+
+- **Total Changes**: {fs.get('total_changes', 0)}
+- **New Files**: {", ".join(new_files) if new_files else "None"}
+- **Modified Files**: {", ".join(modified) if modified else "None"}
+""")
+
+        # Process activity
+        proc = monitoring.get("process_activity", {})
+        if proc and proc.get("total_new", 0) > 0:
+            sections.append(f"""
+#### Process Activity
+
+- **New Processes**: {proc.get('total_new', 0)}
+- **Terminated**: {proc.get('total_terminated', 0)}
+""")
+
+        if sections:
+            return "### Monitoring Data\n" + "\n".join(sections)
+        return ""
+
+    def _format_post_validation_analysis(self, analysis: dict) -> str:
+        """Format post-validation analysis section."""
+        if not analysis:
+            return ""
+
+        recs = analysis.get("recommendations", [])
+        rec_text = "\n".join([f"- {r}" for r in recs]) if recs else "- None"
+
+        return f"""
+### Post-Validation Analysis
+
+- **Confidence**: {analysis.get('confidence', 0.0):.2f}
+- **Evidence Quality**: {analysis.get('evidence_quality', 'unknown')}
+
+**Recommendations**:
+{rec_text}
+"""

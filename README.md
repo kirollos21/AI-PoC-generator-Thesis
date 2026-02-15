@@ -146,6 +146,27 @@ poetry run alembic upgrade head
 python -m src.api.server
 ```
 
+### Setting Up Validation Targets
+
+For comprehensive exploit validation, deploy vulnerable target applications:
+
+```bash
+# Quick setup
+chmod +x scripts/setup_vulnerable_targets.sh
+./scripts/setup_vulnerable_targets.sh
+
+# Or manual setup - see docs/validation_targets.md
+```
+
+This deploys:
+- **DVWA** (SQL injection, XSS, CSRF)
+- **Shellshock RCE** target
+- **WebGoat** (various vulnerabilities)
+
+All targets run in `poc-validation-network` for isolated testing.
+
+See `docs/validation_targets.md` for detailed configuration.
+
 ### Access the Platform
 
 - **API**: http://localhost:8000

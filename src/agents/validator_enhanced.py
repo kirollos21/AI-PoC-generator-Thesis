@@ -10,6 +10,7 @@ Provides additional validation capabilities:
 
 import asyncio
 import json
+import shlex
 import tarfile
 import tempfile
 from datetime import datetime
@@ -83,46 +84,65 @@ class EnhancedValidator:
 
         try:
             # Take pre-execution snapshots
+            fs_before = None
+            procs_before = None
+
             if monitor_filesystem:
-                fs_before = await self._snapshot_filesystem(container)
+                try:
+                    fs_before = await self._snapshot_filesystem(container)
+                except Exception as e:
+                    self.logger.warning("filesystem_snapshot_pre_failed", error=str(e))
+                    monitor_filesystem = False  # Disable if pre-snapshot fails
 
             if monitor_processes:
-                procs_before = await self._snapshot_processes(container)
+                try:
+                    procs_before = await self._snapshot_processes(container)
+                except Exception as e:
+                    self.logger.warning("process_snapshot_pre_failed", error=str(e))
+                    monitor_processes = False  # Disable if pre-snapshot fails
 
             # Start network capture if enabled
-            network_capture_task = None
+            network_capture_started = False
             if monitor_network:
-                network_capture_task = asyncio.create_task(
-                    self._capture_network_traffic(container)
-                )
+                network_capture_started = await self._capture_network_traffic(container)
+                if network_capture_started:
+                    self.logger.debug("network_monitoring_active")
+                else:
+                    self.logger.warning("network_monitoring_disabled")
 
-            # Execute exploit (use base validator)
-            result = await self.validator._execute_exploit(
+            # Execute exploit (use base validator - call _basic_execute_exploit to avoid circular call)
+            result = await self.validator._basic_execute_exploit(
                 container,
                 exploit,
                 cve_id,
+                vuln_type=None,  # Enhanced validator doesn't need vuln_type
             )
 
-            # Stop network capture
-            if network_capture_task:
+            # Stop network capture and retrieve data
+            if network_capture_started:
                 await asyncio.sleep(2)  # Wait for final packets
-                # Note: tcpdump will be terminated when we read results
                 monitoring_data["network_traffic"] = await self._get_network_capture(
                     container
                 )
 
             # Take post-execution snapshots
-            if monitor_filesystem:
-                fs_after = await self._snapshot_filesystem(container)
-                monitoring_data["filesystem_changes"] = self._compare_filesystem(
-                    fs_before, fs_after
-                )
+            if monitor_filesystem and fs_before is not None:
+                try:
+                    fs_after = await self._snapshot_filesystem(container)
+                    monitoring_data["filesystem_changes"] = self._compare_filesystem(
+                        fs_before, fs_after
+                    )
+                except Exception as e:
+                    self.logger.warning("filesystem_snapshot_post_failed", error=str(e))
 
-            if monitor_processes:
-                procs_after = await self._snapshot_processes(container)
-                monitoring_data["process_activity"] = self._compare_processes(
-                    procs_before, procs_after
-                )
+            if monitor_processes and procs_before is not None:
+                try:
+                    procs_after = await self._snapshot_processes(container)
+                    monitoring_data["process_activity"] = self._compare_processes(
+                        procs_before, procs_after
+                    )
+                except Exception as e:
+                    self.logger.warning("process_snapshot_post_failed", error=str(e))
 
             # Enhance result with monitoring data
             result["monitoring"] = monitoring_data
@@ -149,15 +169,43 @@ class EnhancedValidator:
             True if capture started successfully
         """
         try:
-            # Install tcpdump if not present
-            install_cmd = "which tcpdump || (apt-get update -qq && apt-get install -y -qq tcpdump 2>/dev/null || apk add --quiet tcpdump 2>/dev/null) > /dev/null 2>&1"
+            # Check if tcpdump is already installed
+            check_result = container.exec_run("which tcpdump")
 
-            container.exec_run(install_cmd, detach=False)
+            if check_result.exit_code != 0:
+                # Install tcpdump (try apt-get first, then apk for Alpine)
+                self.logger.debug("installing_tcpdump", container_id=container.short_id)
+
+                # Try apt-get (Debian/Ubuntu)
+                install_result = container.exec_run(
+                    "apt-get update -qq && apt-get install -y -qq tcpdump",
+                    detach=False
+                )
+
+                if install_result.exit_code != 0:
+                    # Try apk (Alpine)
+                    install_result = container.exec_run(
+                        "apk add --quiet tcpdump",
+                        detach=False
+                    )
+
+                    if install_result.exit_code != 0:
+                        self.logger.warning(
+                            "tcpdump_install_failed",
+                            container_id=container.short_id,
+                            error="Both apt-get and apk failed"
+                        )
+                        return False
+
+            # Verify tcpdump is now available
+            verify_result = container.exec_run("which tcpdump")
+            if verify_result.exit_code != 0:
+                self.logger.warning("tcpdump_not_available", container_id=container.short_id)
+                return False
 
             # Start tcpdump in background
-            tcpdump_cmd = "tcpdump -i any -w /tmp/traffic.pcap -c 1000 > /dev/null 2>&1 &"
-
-            container.exec_run(tcpdump_cmd, detach=True)
+            tcpdump_cmd = "nohup tcpdump -i any -w /tmp/traffic.pcap -c 1000 >/dev/null 2>&1 &"
+            tcpdump_result = container.exec_run(tcpdump_cmd, detach=False)
 
             self.logger.debug("network_capture_started", container_id=container.short_id)
             return True
@@ -254,9 +302,11 @@ class EnhancedValidator:
             # Get file checksums for tracking changes
             checksums = {}
             for file_path in files[:50]:  # Limit to first 50
-                if file_path:
+                if file_path and file_path.strip():
+                    # Properly escape file path for shell
+                    escaped_path = shlex.quote(file_path)
                     chksum_result = container.exec_run(
-                        f"md5sum '{file_path}' 2>/dev/null || echo 'skip'"
+                        f"md5sum {escaped_path} 2>/dev/null || echo 'skip'"
                     )
                     if chksum_result.output and b"skip" not in chksum_result.output:
                         try:

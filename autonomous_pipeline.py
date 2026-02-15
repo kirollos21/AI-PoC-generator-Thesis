@@ -30,6 +30,8 @@ from src.agents.analyzer_agent import AnalyzerAgent
 from src.agents.generator_agent import GeneratorAgent
 from src.agents.validator_agent import ValidatorAgent
 from src.agents.reporting_agent import ReportingAgent
+from src.agents.target_manager import TargetManager
+from src.agents.exploit_wrapper import ExploitWrapper
 from src.communication.redis_client import RedisClient
 from src.communication.message_broker import MessageBroker
 from src.communication.agent_registry import AgentRegistry
@@ -83,6 +85,7 @@ class AutonomousPipeline:
         self.validator = None
         self.reporter = None
         self.database = None
+        self.target_manager = None
 
         self.logger = logger.bind(component="autonomous_pipeline")
 
@@ -177,6 +180,11 @@ class AutonomousPipeline:
             await self.reporter.start()
             self.logger.info("reporter_initialized")
 
+            # Initialize target manager
+            self.target_manager = TargetManager()
+            await self.target_manager.ensure_network()
+            self.logger.info("target_manager_initialized")
+
             # Wait for all agents to complete initialization
             await asyncio.sleep(1)
             self.logger.info("agents_initialization_complete")
@@ -209,6 +217,10 @@ class AutonomousPipeline:
 
             if self.reporter:
                 await self.reporter.stop()
+
+            # Cleanup targets
+            if self.target_manager:
+                await self.target_manager.cleanup_all()
 
             if self.message_broker:
                 await self.message_broker.stop()

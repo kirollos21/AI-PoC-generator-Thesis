@@ -194,6 +194,15 @@ class ExploitAttempt(Base):
     is_successful: Mapped[bool] = mapped_column(default=False, nullable=False)
     success_indicators: Mapped[Optional[dict]] = mapped_column(JSONB, nullable=True)
 
+    # Enhanced validation fields
+    validation_score: Mapped[Optional[float]] = mapped_column(nullable=True)
+    validation_stage: Mapped[Optional[str]] = mapped_column(String(50), nullable=True)  # 'pre_validation', 'execution', 'post_validation'
+    monitoring_data: Mapped[Optional[dict]] = mapped_column(JSONB, nullable=True)
+    success_confidence: Mapped[Optional[float]] = mapped_column(nullable=True)
+    network_mode_used: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)
+    enhanced_monitoring_enabled: Mapped[bool] = mapped_column(default=False, nullable=False)
+    refinement_iteration: Mapped[int] = mapped_column(default=0, nullable=False)
+
     # Timestamps
     started_at: Mapped[datetime] = mapped_column(server_default=func.now(), nullable=False)
     completed_at: Mapped[Optional[datetime]] = mapped_column(nullable=True)

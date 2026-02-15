@@ -809,7 +809,7 @@ class GeneratorAgent(BaseAgent):
 
                 # Build vulnerability-specific refinement prompt using FeedbackPromptBuilder
                 from src.agents.specialized_exploits.feedback_loop.prompt_builder import FeedbackPromptBuilder
-                from src.agents.specialized_exploits.feedback_loop.models import AttemptSummary
+                from src.agents.specialized_exploits.feedback_loop.models import AttemptSummary, ErrorType
 
                 # Get or create workflow-scoped technique tracker (maintains state across refinements)
                 if workflow_id not in self.workflow_technique_trackers:
@@ -818,13 +818,18 @@ class GeneratorAgent(BaseAgent):
                 technique_tracker = self.workflow_technique_trackers[workflow_id]
 
                 # Build attempt summary for technique tracking
+                import hashlib
+                from datetime import datetime
+
                 attempt_summary = AttemptSummary(
                     attempt_number=iteration,
-                    exploit_code=exploit_code,
-                    feedback=exec_feedback,
-                    failure_analysis=failure_analysis,
-                    techniques_used=self._extract_techniques_from_code(exploit_code, vulnerability_type),
-                    improvement_score=self._calculate_feedback_score(exec_feedback),
+                    timestamp=datetime.now(),
+                    exploit_code_hash=hashlib.md5(exploit_code.encode()).hexdigest(),
+                    error_type=failure_analysis.error_type,
+                    error_message=failure_analysis.root_cause[:200] if failure_analysis.root_cause else "",
+                    success=False,
+                    execution_time=exec_feedback.execution_time if hasattr(exec_feedback, 'execution_time') else 0.0,
+                    changes_made=self._extract_techniques_from_code(exploit_code, vulnerability_type),
                 )
 
                 # Add this attempt to the tracker to avoid repeating failed techniques
@@ -832,22 +837,42 @@ class GeneratorAgent(BaseAgent):
                     exploit_code=exploit_code,
                     vulnerability_type=vulnerability_type,
                     attempt_number=iteration,
-                    success=False,
                 )
 
                 # Use prompt builder with vulnerability-type awareness
-                config = FeedbackLoopConfig(vulnerability_type=vulnerability_type)
+                config = FeedbackLoopConfig()
                 prompt_builder = FeedbackPromptBuilder(config, technique_tracker)
+
+                # Convert dict-based attempt history to AttemptSummary objects
+                converted_history = []
+                for hist_item in attempt_history:
+                    if isinstance(hist_item, dict):
+                        error_type_str = hist_item.get("error_type", "unknown")
+                        try:
+                            error_type_enum = ErrorType(error_type_str)
+                        except ValueError:
+                            error_type_enum = ErrorType.UNKNOWN
+                        converted_history.append(AttemptSummary(
+                            attempt_number=hist_item.get("attempt_number", 0),
+                            timestamp=datetime.now(),
+                            exploit_code_hash="",
+                            error_type=error_type_enum,
+                            error_message=hist_item.get("error_message", ""),
+                            success=hist_item.get("success", False),
+                            execution_time=hist_item.get("execution_time", 0.0),
+                            changes_made=[],
+                        ))
+                    else:
+                        converted_history.append(hist_item)
 
                 # Build context-aware refinement prompt
                 refinement_prompt = prompt_builder.build_refinement_prompt(
-                    vulnerability_type=vulnerability_type,
-                    current_exploit=exploit_code,
+                    original_code=exploit_code,
                     feedback=exec_feedback,
-                    failure_analysis=failure_analysis,
-                    attempt_history=[attempt_summary] + attempt_history,
-                    source_code=analysis.get("code_snippet"),
-                    analysis_context=analysis.get("exploit_strategy"),
+                    analysis=failure_analysis,
+                    attempt_history=[attempt_summary] + converted_history,
+                    cve_id=cve_id,
+                    vulnerability_type=vulnerability_type,
                 )
 
                 # Call LLM with vulnerability-specific guidance

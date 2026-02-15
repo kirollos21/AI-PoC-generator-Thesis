@@ -30,6 +30,16 @@ from src.orchestration.workflow import (
 )
 from src.utils.exceptions import OrchestrationException
 
+# Import target management and exploit wrapping utilities
+try:
+    from src.agents.target_manager import TargetManager
+    from src.agents.exploit_wrapper import ExploitWrapper
+    TARGET_MANAGER_AVAILABLE = True
+except ImportError:
+    TARGET_MANAGER_AVAILABLE = False
+    TargetManager = None
+    ExploitWrapper = None
+
 logger = structlog.get_logger()
 
 
@@ -74,6 +84,12 @@ class Orchestrator(BaseAgent):
         self.enable_vffinder = enable_vffinder
         self.enable_feedback_loop = enable_feedback_loop
         self.llm_provider = llm_provider
+
+        # Initialize target manager if available
+        self.target_manager = None
+        if TARGET_MANAGER_AVAILABLE and TargetManager:
+            self.target_manager = TargetManager()
+            self.logger.info("target_manager_initialized")
 
         # Note: Analysis and generation are now delegated to AnalyzerAgent and GeneratorAgent
         # These flags are kept for backward compatibility but no longer used internally
@@ -147,11 +163,14 @@ class Orchestrator(BaseAgent):
                 error=str(e),
                 message_id=message.message_id,
             )
-            return message.create_response(
-                self.agent_id,
-                {},
-                error={"message": str(e), "type": type(e).__name__},
-            )
+            # Only create response for request messages, not responses/events
+            if hasattr(message, 'create_response'):
+                return message.create_response(
+                    self.agent_id,
+                    {},
+                    error={"message": str(e), "type": type(e).__name__},
+                )
+            return None
 
     async def _handle_start_workflow(self, message: Message) -> ResponseMessage:
         """Handle start workflow request."""
@@ -771,6 +790,38 @@ class Orchestrator(BaseAgent):
             analysis_result = state_machine.context.analysis_result or {}
             vuln_type = analysis_result.get("vulnerability_type", "unknown")
 
+            # Deploy vulnerable target if target manager is available
+            target_url = state_machine.context.metadata.get("target_url")
+            if self.target_manager and TARGET_MANAGER_AVAILABLE:
+                try:
+                    # Deploy target for this vulnerability type
+                    target_info = await self.target_manager.deploy_target(
+                        vuln_type=vuln_type,
+                        cve_id=cve_id,
+                    )
+                    target_url = target_info.get("target_url", target_url)
+                    self.logger.info(
+                        "target_deployed",
+                        vuln_type=vuln_type,
+                        target_url=target_url,
+                    )
+                except Exception as e:
+                    self.logger.warning("target_deployment_failed", error=str(e))
+                    # Continue with default target URL if deployment fails
+
+            # Wrap exploit with validation enhancements
+            if TARGET_MANAGER_AVAILABLE and ExploitWrapper:
+                try:
+                    exploit_data = ExploitWrapper.enhance_exploit_dict(
+                        exploit_data,
+                        target_url=target_url,
+                        vuln_type=vuln_type,
+                    )
+                    self.logger.info("exploit_wrapped_for_validation")
+                except Exception as e:
+                    self.logger.warning("exploit_wrapping_failed", error=str(e))
+                    # Continue with original exploit if wrapping fails
+
             # Send validation request with vuln_type
             request = create_request(
                 sender=self.agent_id,
@@ -781,7 +832,7 @@ class Orchestrator(BaseAgent):
                     "cve_id": cve_id,
                     "exploit": exploit_data,
                     "vuln_type": vuln_type,
-                    "target_url": state_machine.context.metadata.get("target_url"),
+                    "target_url": target_url,
                 },
                 priority=Priority.HIGH,
             )
@@ -807,15 +858,18 @@ class Orchestrator(BaseAgent):
     ) -> None:
         """Handle validation failure with intelligent refinement loop."""
 
-        # Check if refinement enabled
-        if not self.settings.validation.enable_auto_refinement:
+        # Import settings
+        from src.config.settings import settings
+
+        # Check if refinement enabled (use class flag or settings)
+        if not self.enable_feedback_loop and not settings.validation.enable_auto_refinement:
             self.logger.info("auto_refinement_disabled_proceeding_to_report")
             await self._start_reporting(state_machine)
             return
 
         # Get current iteration
         iteration = state_machine.context.metadata.get("refinement_iteration", 0)
-        max_iterations = self.settings.validation.max_refinement_iterations
+        max_iterations = settings.validation.max_refinement_iterations
 
         if iteration >= max_iterations:
             self.logger.warning(
@@ -837,7 +891,7 @@ class Orchestrator(BaseAgent):
         if len(improvement_scores) >= 3:
             recent_scores = improvement_scores[-3:]
             variance = max(recent_scores) - min(recent_scores)
-            min_improvement = self.settings.validation.get("feedback_min_improvement", 0.1)
+            min_improvement = settings.validation.feedback_min_improvement
 
             if variance < min_improvement:
                 self.logger.info(
