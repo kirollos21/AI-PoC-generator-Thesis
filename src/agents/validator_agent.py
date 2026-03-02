@@ -34,6 +34,14 @@ except ImportError:
     ENHANCED_VALIDATOR_AVAILABLE = False
     EnhancedValidator = None
 
+# Import LLM validator
+try:
+    from src.agents.llm_validator import get_llm_validator, LLMValidator
+    LLM_VALIDATOR_AVAILABLE = True
+except ImportError:
+    LLM_VALIDATOR_AVAILABLE = False
+    LLMValidator = None
+
 logger = structlog.get_logger()
 
 
@@ -74,6 +82,7 @@ class ValidatorAgent(BaseAgent):
         self.database = database or Database()
         self.exploit_repo: Optional[ExploitAttemptRepository] = None
         self.enhanced_validator = None  # Initialized on start if enabled
+        self.llm_validator = None  # Initialized on start if enabled
 
         self.logger = logger.bind(
             component="validator_agent",
@@ -133,6 +142,17 @@ class ValidatorAgent(BaseAgent):
             self.logger.info("enhanced_validator_initialized")
         elif self.validation_settings.enable_enhanced_monitoring:
             self.logger.warning("enhanced_monitoring_requested_but_unavailable")
+
+        # Initialize LLM validator if available
+        if LLM_VALIDATOR_AVAILABLE:
+            self.llm_validator = get_llm_validator()
+            if self.llm_validator.initialize():
+                self.logger.info("llm_validator_initialized")
+            else:
+                self.logger.warning("llm_validator_initialization_failed")
+                self.llm_validator = None
+        else:
+            self.logger.warning("llm_validator_not_available")
 
         await super().start()
 
@@ -453,42 +473,13 @@ class ValidatorAgent(BaseAgent):
                 monitor_filesystem=self.validation_settings.monitor_filesystem,
                 monitor_processes=self.validation_settings.monitor_processes,
             )
-            # Enhanced validator passes vuln_type=None — re-check with proper type
-            if vuln_type and vuln_type != "default":
-                stdout = result.get("logs", "").split("\n\nSTDERR:\n")[0].replace("STDOUT:\n", "")
-                stderr = result.get("logs", "").split("\n\nSTDERR:\n")[1] if "\n\nSTDERR:\n" in result.get("logs", "") else ""
-                exit_code = result.get("success_indicators", {}).get("exit_code", -1)
-                result["success_indicators"] = self._check_success_indicators(
-                    stdout, stderr, exit_code, vuln_type=vuln_type
-                )
-                result["success"] = result["success_indicators"]["success"]
         else:
             self.logger.info("using_basic_execution")
             result = await self._basic_execute_exploit(container, exploit, cve_id, vuln_type)
 
-        # Stage 3: Post-validation analysis (score is informational, cannot downgrade success)
+        # Stage 3: LLM-driven validation analysis
         if self.validation_settings.post_validation_analysis:
-            analysis = await self._post_validation_analysis(result, exploit)
-            result["post_validation_analysis"] = analysis
-
-            success_score = self._calculate_success_score(result)
-            result["success_score"] = success_score
-
-            indicator_success = result.get("success", False)
-            score_success = success_score >= self.validation_settings.min_success_score
-
-            if not indicator_success and score_success:
-                result["success"] = True
-                result["success_reason"] = "score_upgrade"
-            elif indicator_success:
-                result["success_reason"] = "indicator_match"
-
-            self.logger.info(
-                "validation_scored",
-                success=result.get("success"),
-                success_score=success_score,
-                reason=result.get("success_reason", "none"),
-            )
+            result = await self._llm_validation_analysis(result, exploit, cve_id, vuln_type)
 
         return result
 
@@ -748,8 +739,78 @@ class ValidatorAgent(BaseAgent):
 
         return checks
 
-    async def _post_validation_analysis(self, result: dict, exploit: dict) -> dict:
-        """Analyze validation results after execution."""
+    async def _llm_validation_analysis(
+        self,
+        result: dict,
+        exploit: dict,
+        cve_id: str,
+        vuln_type: str = None,
+    ) -> dict:
+        """Use LLM to analyze validation results intelligently."""
+
+        # If LLM validator is not available, fall back to rule-based scoring
+        if not self.llm_validator:
+            self.logger.warning("llm_validator_unavailable_using_fallback")
+            return await self._fallback_post_validation(result, exploit)
+
+        try:
+            # Extract execution details
+            logs = result.get("logs", "")
+            stdout = logs.split("\n\nSTDERR:\n")[0].replace("STDOUT:\n", "") if "STDOUT:" in logs else logs
+            stderr = logs.split("\n\nSTDERR:\n")[1] if "\n\nSTDERR:\n" in logs else ""
+            exit_code = result.get("evidence", {}).get("exit_code", result.get("success_indicators", {}).get("exit_code", -1))
+
+            # Get monitoring data if available
+            monitoring_data = result.get("monitoring")
+
+            # Get CVE description from exploit metadata
+            description = exploit.get("description", "No description available")
+
+            # Analyze with LLM
+            llm_result = self.llm_validator.analyze_execution_result(
+                cve_id=cve_id,
+                vulnerability_type=vuln_type or "unknown",
+                description=description,
+                exploit_code=exploit.get("code", ""),
+                stdout=stdout,
+                stderr=stderr,
+                exit_code=exit_code,
+                monitoring_data=monitoring_data,
+            )
+
+            # Merge LLM analysis with existing result
+            result["llm_analysis"] = llm_result
+            result["success"] = llm_result.get("success", result.get("success", False))
+            result["success_score"] = llm_result.get("confidence", 0.0)
+            result["success_reason"] = "llm_analysis"
+
+            # Add LLM-generated evidence and feedback
+            result["success_indicators"]["llm_evidence"] = llm_result.get("evidence", [])
+            result["success_indicators"]["llm_reasoning"] = llm_result.get("reasoning", "")
+
+            if not llm_result.get("success"):
+                result["failure_analysis"] = {
+                    "reasons": llm_result.get("failure_reasons", []),
+                    "suggestions": llm_result.get("suggested_improvements", []),
+                }
+
+            self.logger.info(
+                "llm_validation_complete",
+                success=result["success"],
+                confidence=result["success_score"],
+                method="llm",
+            )
+
+            return result
+
+        except Exception as e:
+            self.logger.error("llm_validation_error", error=str(e))
+            # Fall back to rule-based
+            return await self._fallback_post_validation(result, exploit)
+
+    async def _fallback_post_validation(self, result: dict, exploit: dict) -> dict:
+        """Fallback to rule-based validation when LLM is unavailable."""
+        # exploit parameter kept for signature consistency
         analysis = {"confidence": 0.0, "evidence_quality": "low", "recommendations": []}
 
         evidence = result.get("evidence", {})
@@ -778,16 +839,28 @@ class ValidatorAgent(BaseAgent):
         if success_indicators.get("keywords_found"):
             analysis["confidence"] += 0.2
 
-        # Add recommendations
-        if analysis["evidence_quality"] == "low":
-            analysis["recommendations"].append("Consider adding more logging to exploit code")
-        if not monitoring:
-            analysis["recommendations"].append("Enable enhanced monitoring for better evidence")
+        # Calculate success score
+        score = self._calculate_success_score(result)
 
-        return analysis
+        # Update result
+        result["post_validation_analysis"] = analysis
+        result["success_score"] = score
+        result["success_reason"] = "fallback_rules"
+
+        # Determine final success
+        indicator_success = result.get("success", False)
+        score_success = score >= self.validation_settings.min_success_score
+
+        if not indicator_success and score_success:
+            result["success"] = True
+            result["success_reason"] = "score_upgrade"
+        elif indicator_success:
+            result["success_reason"] = "indicator_match"
+
+        return result
 
     def _calculate_success_score(self, result: dict) -> float:
-        """Calculate comprehensive success score (0.0 to 1.0)."""
+        """Calculate comprehensive success score (0.0 to 1.0) - fallback method."""
         score = 0.0
 
         success_indicators = result.get("success_indicators", {})
@@ -796,12 +869,12 @@ class ValidatorAgent(BaseAgent):
         if success_indicators.get("exit_code_zero"):
             score += 0.3
 
-        # Keywords (0.3) — enough to pass threshold with exit_code alone
+        # Keywords (0.3)
         keywords = success_indicators.get("keywords_found", [])
         if keywords:
             score += min(0.3, len(keywords) * 0.1)
 
-        # Enhanced evidence (0.25) — bonus when monitoring is available
+        # Enhanced evidence (0.25)
         enhanced = result.get("enhanced_evidence", {})
         if enhanced:
             if enhanced.get("network_activity_detected"):
@@ -825,26 +898,42 @@ class ValidatorAgent(BaseAgent):
 
         self.logger.info("installing_dependencies", count=len(dependencies))
 
-        # Install pip if not available
-        pip_check = container.exec_run("python3 -m pip --version || python -m pip --version")
+        # Filter out argparse (it's built-in to Python)
+        filtered_deps = [dep for dep in dependencies if dep.lower() != "argparse"]
+
+        if not filtered_deps:
+            self.logger.info("no_dependencies_to_install", note="argparse is built-in")
+            return
+
+        # Ensure pip is available (usually pre-installed in python:3.11-slim)
+        pip_check = container.exec_run("python3 -m pip --version")
         if pip_check.exit_code != 0:
             self.logger.debug("installing_pip")
-            container.exec_run("apt-get update -qq && apt-get install -y -qq python3-pip 2>/dev/null || apk add py3-pip 2>/dev/null || true")
-
-        # Install dependencies
-        deps_str = " ".join(dependencies)
-        install_cmd = f"python3 -m pip install --quiet --no-cache-dir {deps_str} 2>/dev/null || python -m pip install --quiet --no-cache-dir {deps_str} 2>/dev/null"
-
-        result = container.exec_run(install_cmd)
-
-        if result.exit_code == 0:
-            self.logger.info("dependencies_installed", dependencies=dependencies)
-        else:
-            self.logger.warning(
-                "dependency_installation_failed",
-                dependencies=dependencies,
-                output=result.output.decode()[:200] if result.output else "No output"
+            # Try to install pip if missing
+            container.exec_run(
+                "apt-get update -qq && apt-get install -y -qq python3-pip 2>&1 || "
+                "apk add --quiet py3-pip 2>&1 || "
+                "true"
             )
+
+        # Install dependencies one by one for better error handling
+        for dep in filtered_deps:
+            self.logger.debug("installing_dependency", dependency=dep)
+
+            # Use a more robust installation command
+            install_cmd = f"python3 -m pip install --quiet --no-warn-script-location {dep}"
+
+            result = container.exec_run(install_cmd, demux=False)
+
+            if result.exit_code == 0:
+                self.logger.info("dependency_installed", dependency=dep)
+            else:
+                self.logger.warning(
+                    "dependency_installation_failed",
+                    dependency=dep,
+                    exit_code=result.exit_code,
+                    output=result.output.decode()[:300] if result.output else "No output"
+                )
 
     def _get_default_image(self, vuln_type: str) -> str:
         """Get default Docker image for vulnerability type."""

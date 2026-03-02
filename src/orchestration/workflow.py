@@ -107,6 +107,8 @@ VALID_TRANSITIONS: dict[WorkflowState, list[tuple[WorkflowTransition, WorkflowSt
     ],
     WorkflowState.VALIDATING_FAILED: [
         (WorkflowTransition.RETRY, WorkflowState.GENERATING),  # Go back to generation
+        (WorkflowTransition.REPORT_SUCCESS, WorkflowState.REPORTING),  # Allow reporting even after validation failure
+        (WorkflowTransition.REPORT_FAILURE, WorkflowState.REPORTING_FAILED),  # Allow reporting even after validation failure
         (WorkflowTransition.CANCEL, WorkflowState.FAILED),
     ],
     WorkflowState.REPORTING: [

@@ -101,14 +101,14 @@ class EnhancedValidator:
                     self.logger.warning("process_snapshot_pre_failed", error=str(e))
                     monitor_processes = False  # Disable if pre-snapshot fails
 
-            # Start network capture if enabled
+            # Start network capture if enabled (optional)
             network_capture_started = False
             if monitor_network:
                 network_capture_started = await self._capture_network_traffic(container)
                 if network_capture_started:
                     self.logger.debug("network_monitoring_active")
                 else:
-                    self.logger.warning("network_monitoring_disabled")
+                    self.logger.debug("network_monitoring_disabled", note="tcpdump not available")
 
             # Execute exploit (use base validator - call _basic_execute_exploit to avoid circular call)
             result = await self.validator._basic_execute_exploit(
@@ -176,24 +176,25 @@ class EnhancedValidator:
                 # Install tcpdump (try apt-get first, then apk for Alpine)
                 self.logger.debug("installing_tcpdump", container_id=container.short_id)
 
-                # Try apt-get (Debian/Ubuntu)
+                # Try apt-get (Debian/Ubuntu) - suppress output
                 install_result = container.exec_run(
-                    "apt-get update -qq && apt-get install -y -qq tcpdump",
+                    "apt-get update -qq 2>&1 && apt-get install -y -qq tcpdump 2>&1",
                     detach=False
                 )
 
                 if install_result.exit_code != 0:
                     # Try apk (Alpine)
                     install_result = container.exec_run(
-                        "apk add --quiet tcpdump",
+                        "apk add --quiet tcpdump 2>&1",
                         detach=False
                     )
 
                     if install_result.exit_code != 0:
-                        self.logger.warning(
-                            "tcpdump_install_failed",
+                        # tcpdump installation is optional, not critical
+                        self.logger.debug(
+                            "tcpdump_unavailable",
                             container_id=container.short_id,
-                            error="Both apt-get and apk failed"
+                            note="Network monitoring disabled - tcpdump not installable"
                         )
                         return False
 

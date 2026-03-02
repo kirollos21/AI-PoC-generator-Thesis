@@ -359,7 +359,7 @@ class AgentRegistry:
                 agent
                 for agent in all_agents
                 if any(cap.action == action for cap in agent.capabilities)
-                and agent.status in [AgentStatus.READY, AgentStatus.IDLE]
+                and agent.status in [AgentStatus.READY, AgentStatus.IDLE, AgentStatus.BUSY]
             ]
 
             return matching_agents

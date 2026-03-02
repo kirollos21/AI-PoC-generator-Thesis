@@ -936,7 +936,14 @@ class Orchestrator(BaseAgent):
         )
 
         if not generator_agents:
-            self.logger.error("no_generator_for_refinement")
+            # Log all available agents for debugging
+            all_agents = await self.agent_registry.list_agents()
+            self.logger.error(
+                "no_generator_for_refinement",
+                available_agents=[f"{a.agent_id}({a.status})" for a in all_agents],
+                looking_for=ActionType.REFINE_EXPLOIT.value,
+            )
+            # Proceed to reporting with failed validation
             await self._start_reporting(state_machine)
             return
 
@@ -1097,8 +1104,19 @@ class Orchestrator(BaseAgent):
             )
 
             if not reporter_agents:
-                self.logger.warning("no_reporter_agents_found")
+                # Log all available agents for debugging
+                all_agents = await self.agent_registry.list_agents()
+                self.logger.warning(
+                    "no_reporter_agents_found",
+                    available_agents=[f"{a.agent_id}({a.status})" for a in all_agents],
+                    looking_for=ActionType.GENERATE_REPORT.value,
+                )
                 # Skip reporting - transition to completed
+                # Use START transition to move from VALIDATING_FAILED to REPORTING, then REPORT_SUCCESS
+                if state_machine.context.state == WorkflowState.VALIDATING_FAILED:
+                    # For failed validation, we still want to report (even if partial)
+                    state_machine.context.state = WorkflowState.REPORTING
+
                 state_machine.transition(
                     WorkflowTransition.REPORT_SUCCESS,
                     result={
