@@ -387,18 +387,22 @@ class Orchestrator(BaseAgent):
 
         elif current_state == WorkflowState.GENERATING:
             # GeneratorAgent returns: {"cve_id": ..., "workflow_id": ..., "exploit": {...}}
-            # Store full payload including exploit
             generation_data = {
                 "exploit": message.payload.get("exploit", {}),
                 "generation_method": "generator_agent",
                 "success": True,
             }
+            # Preserve agentic session summary for cross-iteration learning
+            session_summary = message.payload.get("session_summary")
+            if session_summary:
+                state_machine.context.metadata["last_session_summary"] = session_summary
+                generation_data["session_summary"] = session_summary
+
             state_machine.transition(
                 WorkflowTransition.GENERATE_SUCCESS,
                 result=generation_data,
             )
             await self._store_workflow(state_machine.context)
-            # Continue to validation
             await self._start_validation(state_machine)
 
         elif current_state == WorkflowState.VALIDATING:
@@ -593,20 +597,41 @@ class Orchestrator(BaseAgent):
             await self._store_workflow(state_machine.context)
 
     async def _start_generation(self, state_machine: WorkflowStateMachine) -> None:
-        """Start generation phase with GeneratorAgent."""
+        """Start generation phase with GeneratorAgent.
+
+        Deploys the vulnerable target *before* generation so the agentic
+        generator can probe it during exploit development.
+        """
         try:
-            # Note: State should already be GENERATING from previous ANALYZE_SUCCESS transition
-            # Get data from previous phases
             analysis_result = state_machine.context.analysis_result or {}
             cve_id = state_machine.context.cve_id
             workflow_id = state_machine.context.workflow_id
             target_url = state_machine.context.metadata.get("target_url", "http://localhost:8080")
+            vuln_type = analysis_result.get("vulnerability_type", "unknown")
 
             self.logger.info(
                 "starting_generation",
                 cve_id=cve_id,
                 workflow_id=workflow_id,
             )
+
+            # Deploy target early so the agentic generator can probe it
+            if (self.target_manager
+                    and TARGET_MANAGER_AVAILABLE
+                    and not state_machine.context.metadata.get("target_deployed")):
+                try:
+                    target_info = await self.target_manager.deploy_target(
+                        vuln_type=vuln_type, cve_id=cve_id,
+                    )
+                    target_url = target_info.get("target_url", target_url)
+                    state_machine.context.metadata["target_url"] = target_url
+                    state_machine.context.metadata["target_deployed"] = True
+                    self.logger.info(
+                        "target_deployed_for_generation",
+                        vuln_type=vuln_type, target_url=target_url,
+                    )
+                except Exception as e:
+                    self.logger.warning("target_deployment_failed_before_generation", error=str(e))
 
             # Find generator agents
             generator_agents = await self.agent_registry.find_agent_by_capability(
@@ -622,10 +647,8 @@ class Orchestrator(BaseAgent):
                 await self._store_workflow(state_machine.context)
                 return
 
-            # Use first available generator
             generator = generator_agents[0]
 
-            # Send generation request
             request = create_request(
                 sender=self.agent_id,
                 recipient=generator.agent_id,
@@ -646,9 +669,6 @@ class Orchestrator(BaseAgent):
                 workflow_id=workflow_id,
                 generator=generator.agent_id,
             )
-
-            # Response will be handled by _handle_response
-            # Don't transition here - wait for generator response
 
         except Exception as e:
             self.logger.error("generation_failed", error=str(e))
@@ -790,16 +810,19 @@ class Orchestrator(BaseAgent):
             analysis_result = state_machine.context.analysis_result or {}
             vuln_type = analysis_result.get("vulnerability_type", "unknown")
 
-            # Deploy vulnerable target if target manager is available
+            # Deploy target if not already deployed during generation phase
             target_url = state_machine.context.metadata.get("target_url")
-            if self.target_manager and TARGET_MANAGER_AVAILABLE:
+            if (self.target_manager
+                    and TARGET_MANAGER_AVAILABLE
+                    and not state_machine.context.metadata.get("target_deployed")):
                 try:
-                    # Deploy target for this vulnerability type
                     target_info = await self.target_manager.deploy_target(
                         vuln_type=vuln_type,
                         cve_id=cve_id,
                     )
                     target_url = target_info.get("target_url", target_url)
+                    state_machine.context.metadata["target_url"] = target_url
+                    state_machine.context.metadata["target_deployed"] = True
                     self.logger.info(
                         "target_deployed",
                         vuln_type=vuln_type,
@@ -807,7 +830,6 @@ class Orchestrator(BaseAgent):
                     )
                 except Exception as e:
                     self.logger.warning("target_deployment_failed", error=str(e))
-                    # Continue with default target URL if deployment fails
 
             # Wrap exploit with validation enhancements
             if TARGET_MANAGER_AVAILABLE and ExploitWrapper:
@@ -821,6 +843,14 @@ class Orchestrator(BaseAgent):
                 except Exception as e:
                     self.logger.warning("exploit_wrapping_failed", error=str(e))
                     # Continue with original exploit if wrapping fails
+
+            # Inject CVE description so the validator has full context.
+            # The exploit generator dict never carries this; we source it from
+            # the scraping result stored in the workflow state.
+            scraping_result = state_machine.context.scraping_result or {}
+            cve_description = scraping_result.get("description", "")
+            if cve_description:
+                exploit_data["cve_description"] = cve_description
 
             # Send validation request with vuln_type
             request = create_request(
@@ -949,28 +979,36 @@ class Orchestrator(BaseAgent):
 
         generator = generator_agents[0]
 
-        # Build structured refinement request with analysis context and vulnerability type
+        # Build structured refinement request with analysis context, vulnerability
+        # type, and the agentic session summary from the previous generation.
+        refinement_payload = {
+            "workflow_id": state_machine.context.workflow_id,
+            "cve_id": state_machine.context.cve_id,
+            "previous_exploit": state_machine.context.generation_result.get("exploit"),
+            "validation_feedback": {
+                "success": validation_result.get("success", False),
+                "evidence": validation_result.get("evidence", {}),
+                "success_indicators": validation_result.get("success_indicators", {}),
+                "logs": validation_result.get("logs", ""),
+                "execution_time": validation_result.get("execution_time", 0),
+            },
+            "iteration": iteration,
+            "attempt_history": refinement_history,
+            "analysis": state_machine.context.analysis_result,
+            "target_url": state_machine.context.metadata.get("target_url"),
+        }
+
+        # Pass the last agentic session summary so the generator can seed a
+        # fresh agentic session with distilled learnings.
+        last_summary = state_machine.context.metadata.get("last_session_summary")
+        if last_summary:
+            refinement_payload["session_summary"] = last_summary
+
         request = create_request(
             sender=self.agent_id,
             recipient=generator.agent_id,
             action=ActionType.REFINE_EXPLOIT,
-            payload={
-                "workflow_id": state_machine.context.workflow_id,
-                "cve_id": state_machine.context.cve_id,
-                "previous_exploit": state_machine.context.generation_result.get("exploit"),
-                "validation_feedback": {
-                    "success": validation_result.get("success", False),
-                    "evidence": validation_result.get("evidence", {}),
-                    "success_indicators": validation_result.get("success_indicators", {}),
-                    "logs": validation_result.get("logs", ""),
-                    "execution_time": validation_result.get("execution_time", 0),
-                },
-                "iteration": iteration,
-                "attempt_history": refinement_history,
-                # CRITICAL: Pass analysis context for vulnerability-aware refinement
-                "analysis": state_machine.context.analysis_result,  # Original analysis from AnalyzerAgent
-                "target_url": state_machine.context.metadata.get("target_url"),
-            },
+            payload=refinement_payload,
             priority=Priority.HIGH,
         )
 

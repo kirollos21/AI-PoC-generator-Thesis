@@ -111,11 +111,12 @@ class EnhancedValidator:
                     self.logger.debug("network_monitoring_disabled", note="tcpdump not available")
 
             # Execute exploit (use base validator - call _basic_execute_exploit to avoid circular call)
+            # Pass vuln_type from exploit dict so type-specific success keywords are checked
             result = await self.validator._basic_execute_exploit(
                 container,
                 exploit,
                 cve_id,
-                vuln_type=None,  # Enhanced validator doesn't need vuln_type
+                vuln_type=exploit.get("type") or exploit.get("vuln_type"),
             )
 
             # Stop network capture and retrieve data

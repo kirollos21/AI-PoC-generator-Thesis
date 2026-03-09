@@ -5,8 +5,10 @@ Executes exploits in isolated Docker environments and verifies success.
 """
 
 import asyncio
+import json
 import tempfile
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
@@ -278,12 +280,28 @@ class ValidatorAgent(BaseAgent):
         if not cve_id or not exploit:
             raise ValidationException("cve_id and exploit are required")
 
+        # The orchestrator sends target_url both inside exploit_data (via ExploitWrapper)
+        # and as a top-level payload key.  If ExploitWrapper failed or was unavailable the
+        # exploit dict may not have it — ensure it is always set before validation.
+        payload_target_url = message.payload.get("target_url")
+        if payload_target_url and not exploit.get("target_url"):
+            exploit = dict(exploit)           # don't mutate the caller's dict
+            exploit["target_url"] = payload_target_url
+
         self.logger.info(
             "validating_exploit",
             cve_id=cve_id,
             workflow_id=workflow_id,
             vuln_type=vuln_type,
             vuln_type_raw=raw_vuln_type,
+        )
+
+        # Always persist the exploit to disk so every run can be inspected later
+        self._save_exploit_for_inspection(
+            cve_id=cve_id,
+            exploit=exploit,
+            workflow_id=workflow_id,
+            vuln_type=vuln_type,
         )
 
         start_time = time.time()
@@ -502,24 +520,179 @@ class ValidatorAgent(BaseAgent):
             if dependencies and language == "python":
                 await self._install_python_dependencies(container, dependencies)
 
-            # Create tar archive with exploit code
+            # ── Build the code that will actually run ─────────────────────────
+            # For Python exploits we prepend a monkey-patch that intercepts every
+            # requests.Session.request call and prints the FULL HTTP response body
+            # unconditionally to stdout.  This guarantees the validator sees all
+            # server responses regardless of whether the exploit's own detection
+            # logic fires, and removes any dependency on the exploit printing them.
             import tarfile
             from io import BytesIO
 
-            # Determine target filename
             if language == "python":
+                # Injected before the exploit's own code so it takes effect for
+                # any HTTP library the exploit uses.
+                # Covers: requests, urllib.request, httpx (sync+async), aiohttp.
+                RESPONSE_SHIM = '''\
+# ── validator response shim (injected) ───────────────────────────────────────
+import sys as _v_sys
+
+# ── requests shim ─────────────────────────────────────────────────────────────
+try:
+    import requests as _v_requests
+    _v_orig_request = _v_requests.Session.request
+    def _v_patched_request(self, method, url, **kwargs):
+        try:
+            resp = _v_orig_request(self, method, url, **kwargs)
+            _v_sys.stdout.write(
+                f"[HTTP] {method.upper()} {url} -> {resp.status_code}\\n"
+                f"[RESPONSE BODY]\\n{resp.text[:4000]}\\n[END RESPONSE]\\n"
+            )
+            _v_sys.stdout.flush()
+            return resp
+        except Exception as _v_e:
+            _v_sys.stderr.write(f"[HTTP ERROR] {method.upper()} {url}: {_v_e}\\n")
+            raise
+    _v_requests.Session.request = _v_patched_request
+except ImportError:
+    pass
+
+# ── urllib.request shim ───────────────────────────────────────────────────────
+try:
+    import urllib.request as _v_urllib
+    _v_orig_urlopen = _v_urllib.urlopen
+    def _v_patched_urlopen(url, data=None, *args, **kwargs):
+        try:
+            resp = _v_orig_urlopen(url, data, *args, **kwargs)
+            url_str = url if isinstance(url, str) else getattr(url, "full_url", str(url))
+            body = resp.read(4000)
+            try:
+                body_text = body.decode("utf-8", errors="replace")
+            except Exception:
+                body_text = repr(body)
+            _v_sys.stdout.write(
+                f"[HTTP] {'POST' if data else 'GET'} {url_str} -> {resp.status}\\n"
+                f"[RESPONSE BODY]\\n{body_text}\\n[END RESPONSE]\\n"
+            )
+            _v_sys.stdout.flush()
+            # Wrap in a replay-able object so callers can still read the body
+            import io
+            class _ReplayResponse:
+                def __init__(self, inner, body_bytes):
+                    self._inner = inner
+                    self._body = io.BytesIO(body_bytes)
+                def read(self, n=-1): return self._body.read(n)
+                def __getattr__(self, name): return getattr(self._inner, name)
+                def __enter__(self): return self
+                def __exit__(self, *a): pass
+            return _ReplayResponse(resp, body)
+        except Exception as _v_e:
+            _v_sys.stderr.write(f"[HTTP ERROR] urlopen {url}: {_v_e}\\n")
+            raise
+    _v_urllib.urlopen = _v_patched_urlopen
+except Exception:
+    pass
+
+# ── httpx shim (sync + async) ─────────────────────────────────────────────────
+try:
+    import httpx as _v_httpx
+
+    # Sync client
+    _v_orig_httpx_send = _v_httpx.Client.send
+    def _v_patched_httpx_send(self, request, *args, **kwargs):
+        try:
+            resp = _v_orig_httpx_send(self, request, *args, **kwargs)
+            _v_sys.stdout.write(
+                f"[HTTP] {request.method} {request.url} -> {resp.status_code}\\n"
+                f"[RESPONSE BODY]\\n{resp.text[:4000]}\\n[END RESPONSE]\\n"
+            )
+            _v_sys.stdout.flush()
+            return resp
+        except Exception as _v_e:
+            _v_sys.stderr.write(f"[HTTP ERROR] httpx {request.method} {request.url}: {_v_e}\\n")
+            raise
+    _v_httpx.Client.send = _v_patched_httpx_send
+
+    # Async client — define with async def so it can await the original
+    _v_orig_httpx_async_send = _v_httpx.AsyncClient.send
+    async def _v_patched_httpx_async_send(self, request, *args, **kwargs):
+        try:
+            resp = await _v_orig_httpx_async_send(self, request, *args, **kwargs)
+            _v_sys.stdout.write(
+                f"[HTTP] {request.method} {request.url} -> {resp.status_code}\\n"
+                f"[RESPONSE BODY]\\n{resp.text[:4000]}\\n[END RESPONSE]\\n"
+            )
+            _v_sys.stdout.flush()
+            return resp
+        except Exception as _v_e:
+            _v_sys.stderr.write(f"[HTTP ERROR] httpx-async {request.method} {request.url}: {_v_e}\\n")
+            raise
+    _v_httpx.AsyncClient.send = _v_patched_httpx_async_send
+
+except ImportError:
+    pass
+
+# ── aiohttp shim ──────────────────────────────────────────────────────────────
+# aiohttp responses are streamed — the body is only available after an explicit
+# await resp.text() / resp.read().  We wrap _request so that after the response
+# is returned we attach a hook that fires when the caller reads the body.
+try:
+    import aiohttp as _v_aiohttp
+
+    _v_orig_aiohttp_request = _v_aiohttp.ClientSession._request
+    async def _v_patched_aiohttp_request(self, method, str_or_url, **kwargs):
+        resp = await _v_orig_aiohttp_request(self, method, str_or_url, **kwargs)
+
+        # Wrap read() and text() to emit the body the first time they are called
+        _v_orig_read = resp.read
+        _v_orig_text = resp.text
+        _v_printed = [False]
+
+        async def _emit(body_text):
+            if not _v_printed[0]:
+                _v_printed[0] = True
+                _v_sys.stdout.write(
+                    f"[HTTP] {method.upper()} {str_or_url} -> {resp.status}\\n"
+                    f"[RESPONSE BODY]\\n{body_text[:4000]}\\n[END RESPONSE]\\n"
+                )
+                _v_sys.stdout.flush()
+
+        async def _patched_read():
+            data = await _v_orig_read()
+            await _emit(data.decode("utf-8", errors="replace"))
+            return data
+
+        async def _patched_text(*a, **kw):
+            text = await _v_orig_text(*a, **kw)
+            await _emit(text)
+            return text
+
+        resp.read = _patched_read
+        resp.text = _patched_text
+        return resp
+
+    _v_aiohttp.ClientSession._request = _v_patched_aiohttp_request
+
+except ImportError:
+    pass
+# ── end shim ─────────────────────────────────────────────────────────────────
+
+'''
+                instrumented_code = RESPONSE_SHIM + exploit_code
                 target_name = "exploit.py"
             elif language == "bash":
+                instrumented_code = exploit_code
                 target_name = "exploit.sh"
             else:
+                instrumented_code = exploit_code
                 target_name = f"exploit.{language}"
 
             # Create tar archive in memory
             tar_stream = BytesIO()
             tar = tarfile.TarFile(fileobj=tar_stream, mode='w')
 
-            # Add exploit code to tar
-            exploit_data = exploit_code.encode('utf-8')
+            # Add instrumented code to tar
+            exploit_data = instrumented_code.encode('utf-8')
             tarinfo = tarfile.TarInfo(name=target_name)
             tarinfo.size = len(exploit_data)
             tarinfo.mode = 0o755  # Make executable
@@ -531,31 +704,58 @@ class ValidatorAgent(BaseAgent):
             container.put_archive("/tmp", tar_stream.read())
 
             # Build execution command
-            # Add target URL as argument if exploit supports it and we have a target_url
+            # Inject target URL using multiple strategies so the exploit reaches the right host.
+            # IMPORTANT: Docker exec_run does NOT run through a shell, so env-var assignments
+            # like "TARGET_URL=... cmd" are NOT valid — Docker would try to execute a binary
+            # literally named "TARGET_URL=...".  Use the `environment` parameter instead.
             target_url = exploit.get("target_url")
+            exec_env = {}
 
             if language == "python":
                 base_cmd = "python3 /tmp/exploit.py"
                 fallback_cmd = "python /tmp/exploit.py"
 
-                # Add target URL argument if available and exploit expects it
-                if target_url and "--target" in exploit_code:
-                    base_cmd += f" --target {target_url}"
-                    fallback_cmd += f" --target {target_url}"
+                if target_url:
+                    # Strategy 1: detect the CLI argument name the LLM used
+                    _common_url_args = [
+                        "--target", "--url", "--host", "--base-url",
+                        "--target-url", "-t", "-u",
+                    ]
+                    matched_arg = next(
+                        (a for a in _common_url_args if a in exploit_code), None
+                    )
+                    if matched_arg:
+                        base_cmd += f" {matched_arg} {target_url}"
+                        fallback_cmd += f" {matched_arg} {target_url}"
 
-                exec_cmd = f"{base_cmd} || {fallback_cmd}"
+                    # Strategy 2: always expose TARGET_URL via the Docker environment dict.
+                    # This lets exploits that use os.environ.get('TARGET_URL') work even when
+                    # the argument name doesn't match.
+                    exec_env["TARGET_URL"] = target_url
+
+                    self.logger.info(
+                        "exploit_target_url_injected",
+                        target_url=target_url,
+                        cli_arg=matched_arg,
+                    )
+                else:
+                    self.logger.warning("exploit_no_target_url", note="exploit may use a hardcoded URL")
+
+                # Use sh -c so that "cmd1 || cmd2" works as a proper shell fallback
+                exec_cmd = ["sh", "-c", f"{base_cmd} || {fallback_cmd}"]
             elif language == "bash":
-                exec_cmd = "bash /tmp/exploit.sh"
-                if target_url and "$TARGET_URL" in exploit_code:
-                    exec_cmd = f"TARGET_URL={target_url} {exec_cmd}"
+                exec_cmd = ["sh", "-c", "bash /tmp/exploit.sh"]
+                if target_url:
+                    exec_env["TARGET_URL"] = target_url
             else:
-                exec_cmd = f"/tmp/exploit.{language}"
+                exec_cmd = [f"/tmp/exploit.{language}"]
 
-            # Note: exec_run doesn't support timeout parameter
-            # Timeout is handled at the container level
+            self.logger.debug("exploit_exec_cmd", cmd=str(exec_cmd)[:200])
+
             exec_result = container.exec_run(
                 exec_cmd,
                 demux=True,
+                environment=exec_env if exec_env else None,
             )
 
             exit_code = exec_result.exit_code
@@ -578,16 +778,33 @@ class ValidatorAgent(BaseAgent):
                 "success_keywords_found": success_indicators["keywords_found"],
             }
 
-            self.logger.debug(
-                "exploit_executed",
-                exit_code=exit_code,
-                success=success_indicators["success"],
-            )
+            if success_indicators["success"]:
+                self.logger.info(
+                    "exploit_executed",
+                    exit_code=exit_code,
+                    success=True,
+                    keywords_found=success_indicators["keywords_found"],
+                )
+            else:
+                # Log output at INFO so failures are always visible without --verbose
+                self.logger.info(
+                    "exploit_executed_no_success",
+                    exit_code=exit_code,
+                    keywords_found=success_indicators["keywords_found"],
+                    errors_in_stderr=success_indicators.get("errors_found", []),
+                    stdout_preview=stdout[:400] if stdout else "(empty)",
+                    stderr_preview=stderr[:400] if stderr else "(empty)",
+                )
 
             return {
                 "success": success_indicators["success"],
                 "evidence": evidence,
                 "success_indicators": success_indicators,
+                # Store raw streams separately so the LLM validator can access them
+                # at their original length without going through the formatted log string.
+                "stdout": stdout,
+                "stderr": stderr,
+                # Human-readable log kept for backward compatibility / reporting
                 "logs": f"STDOUT:\n{stdout[:3000]}\n\nSTDERR:\n{stderr[:3000]}",
             }
 
@@ -615,17 +832,22 @@ class ValidatorAgent(BaseAgent):
         exit_code: int,
         vuln_type: str = None,
     ) -> dict:
-        """Check for exploit success indicators (context-aware)."""
-        # Base keywords
-        success_keywords = [
-            "SUCCESSFUL",
-            "SUCCESS",
-            "EXPLOITATION SUCCESSFUL",
-            "EXPLOITED",
-            "PWNED",
-        ]
+        """Offline keyword/exit-code heuristic for exploit success.
 
-        # Add type-specific keywords
+        This is a FALLBACK mechanism used in two cases only:
+          1. The LLM validator is unavailable (no API key / network error).
+          2. The LLM returned a low-confidence result and a tiebreaker is needed.
+
+        When the LLM is running, its contextual judgment supersedes this check.
+        Do NOT add business logic here expecting it to affect the primary validation
+        path — extend the LLM prompt in llm_validator.py instead.
+        """
+        # No generic self-reported strings ("SUCCESS", "PWNED", etc.) — those come
+        # from the exploit script itself and are not independent evidence.
+        # Only look for actual target-produced output (file contents, command output, etc.).
+        success_keywords = []
+
+        # Type-specific target-evidence keywords
         if vuln_type:
             type_keywords = self._get_type_specific_keywords(vuln_type)
             success_keywords.extend(type_keywords)
@@ -640,11 +862,13 @@ class ValidatorAgent(BaseAgent):
         error_keywords = ["error", "exception", "failed", "timeout", "denied", "forbidden"]
         errors_found = [kw for kw in error_keywords if kw.lower() in stderr.lower()]
 
-        # Determine success
-        success = (exit_code == 0 or len(keywords_found) > 0) and len(errors_found) < 3
+        # Require at least one target-evidence keyword; exit_code==0 alone is
+        # NOT enough — many exploit scripts exit 0 even when nothing was found.
+        # exit_code==0 only adds a small confidence bonus on top of keyword hits.
+        success = len(keywords_found) > 0 and len(errors_found) < 3
 
         # Calculate confidence
-        confidence = min(1.0, len(keywords_found) * 0.3 + (0.2 if exit_code == 0 else 0))
+        confidence = min(1.0, len(keywords_found) * 0.3 + (0.1 if exit_code == 0 else 0))
 
         return {
             "success": success,
@@ -656,31 +880,30 @@ class ValidatorAgent(BaseAgent):
         }
 
     def _get_type_specific_keywords(self, vuln_type: str) -> list[str]:
-        """Get vulnerability-type specific success keywords."""
+        """Target-produced evidence keywords for offline/fallback validation only.
+
+        These are strings the TARGET SERVER or OS would produce if the exploit
+        worked — NOT strings the exploit script itself might print.
+        """
         type_keywords = {
             "sqli": [
-                "sql", "database", "injection", "union", "select",
-                "root@localhost", "information_schema", "table_name",
+                "root@localhost", "information_schema", "table_name", "column_name",
+                "mysql>", "syntax error in your sql",
             ],
             "xss": [
-                "<script>", "alert(", "xss", "executed",
-                "document.cookie", "onerror",
+                "<script>", "onerror=", "document.cookie", "alert(",
             ],
             "rce": [
-                "root", "uid=0", "uid=", "admin", "shell",
-                "command executed", "whoami",
+                "uid=0", "uid=", "root:x:", "www-data", "/bin/bash", "/bin/sh",
             ],
             "path_traversal": [
-                "root:x:", "root:x:0", "/etc/passwd", "file contents",
-                "daemon:x:", "bin:x:", "nobody:x:",
-                "../", "directory traversal",
+                "root:x:", "daemon:x:", "bin:x:", "nobody:x:", "sys:x:",
             ],
             "ssrf": [
-                "response", "internal", "metadata",
-                "169.254.169.254", "127.0.0.1",
+                "169.254.169.254", "ami-id", "instance-id", "ec2",
             ],
             "deserialization": [
-                "deserialized", "payload executed", "gadget",
+                "java.lang.runtime", "processbuilder", "deserializ",
             ],
         }
         return type_keywords.get(vuln_type.lower(), [])
@@ -754,17 +977,43 @@ class ValidatorAgent(BaseAgent):
             return await self._fallback_post_validation(result, exploit)
 
         try:
-            # Extract execution details
-            logs = result.get("logs", "")
-            stdout = logs.split("\n\nSTDERR:\n")[0].replace("STDOUT:\n", "") if "STDOUT:" in logs else logs
-            stderr = logs.split("\n\nSTDERR:\n")[1] if "\n\nSTDERR:\n" in logs else ""
-            exit_code = result.get("evidence", {}).get("exit_code", result.get("success_indicators", {}).get("exit_code", -1))
+            # ── Raw stdout/stderr ─────────────────────────────────────────────
+            # Prefer the dedicated raw keys written by _basic_execute_exploit so
+            # the LLM gets the full output, not the version already truncated to
+            # 3 000 chars inside the "logs" formatted string.
+            stdout = result.get("stdout", "")
+            stderr = result.get("stderr", "")
+            if not stdout and not stderr:
+                # Fallback: parse the legacy "logs" field for backward compat
+                logs = result.get("logs", "")
+                stdout = logs.split("\n\nSTDERR:\n")[0].replace("STDOUT:\n", "") if "STDOUT:" in logs else logs
+                stderr = logs.split("\n\nSTDERR:\n")[1] if "\n\nSTDERR:\n" in logs else ""
 
-            # Get monitoring data if available
-            monitoring_data = result.get("monitoring")
+            exit_code = result.get("evidence", {}).get(
+                "exit_code",
+                result.get("success_indicators", {}).get("exit_code", -1),
+            )
 
-            # Get CVE description from exploit metadata
-            description = exploit.get("description", "No description available")
+            # ── Monitoring data ───────────────────────────────────────────────
+            # Merge the structured monitoring dict with the enhanced_evidence
+            # summary so the LLM sees both raw signals and interpreted findings.
+            monitoring_data: dict = result.get("monitoring") or {}
+            enhanced_evidence = result.get("enhanced_evidence")
+            if enhanced_evidence:
+                monitoring_data = dict(monitoring_data)   # don't mutate original
+                monitoring_data["enhanced_evidence"] = enhanced_evidence
+
+            # ── CVE description ───────────────────────────────────────────────
+            # The exploit dict typically has no "description" key.  The real CVE
+            # description is stored under "cve_description" in the exploit wrapper
+            # metadata (set by the orchestrator) — fall back in priority order.
+            description = (
+                exploit.get("cve_description")
+                or exploit.get("description")
+                or "No description available"
+            )
+
+            target_url = exploit.get("target_url")
 
             # Analyze with LLM
             llm_result = self.llm_validator.analyze_execution_result(
@@ -775,30 +1024,85 @@ class ValidatorAgent(BaseAgent):
                 stdout=stdout,
                 stderr=stderr,
                 exit_code=exit_code,
-                monitoring_data=monitoring_data,
+                monitoring_data=monitoring_data if monitoring_data else None,
+                target_url=target_url,
             )
+
+            # ----------------------------------------------------------------
+            # ----------------------------------------------------------------
+            # LLM-first success determination
+            #
+            # The LLM is the primary judge.  It receives the full stdout,
+            # stderr, exploit code, CVE description, and monitoring data and
+            # can reason about success for any vulnerability type without
+            # relying on hardcoded keyword lists.
+            #
+            # The basic keyword/exit-code check (basic_success) is kept as a
+            # tiebreaker for the cases where the LLM is uncertain, and as the
+            # sole mechanism when the LLM is unavailable (see
+            # _fallback_post_validation).
+            #
+            # Decision order:
+            #   1. LLM says True              → success  (LLM found evidence)
+            #   2. LLM says False, confident,
+            #      genuine exploit failure     → failure  (LLM is certain)
+            #   3. Infrastructure/env failure  → defer to basic check
+            #   4. LLM uncertain              → defer to basic check
+            # ----------------------------------------------------------------
+            llm_success = bool(llm_result.get("success", False))
+            llm_confidence = float(llm_result.get("confidence", 0.5))
+            failure_type = llm_result.get("failure_type", "unknown")
+            code_correct = bool(llm_result.get("code_correctness", False))
+            basic_success = bool(result.get("success", False))
+
+            # Infrastructure problems are not the exploit's fault; the LLM
+            # cannot reliably assess success when the target was unreachable.
+            infra_failures = {"connection_error", "environment_issue", "unknown"}
+
+            # Confidence threshold above which the LLM's "failed" verdict is
+            # trusted for a genuine exploit / response failure.
+            LLM_CONFIDENCE_THRESHOLD = 0.6
+
+            if llm_success:
+                final_success = True
+            elif failure_type in infra_failures:
+                # Infrastructure issue — LLM can't observe evidence; use basic.
+                final_success = basic_success
+            elif llm_confidence >= LLM_CONFIDENCE_THRESHOLD:
+                # LLM is reasonably sure the exploit genuinely failed.
+                final_success = False
+            else:
+                # LLM is uncertain — use basic keyword check as tiebreaker.
+                final_success = basic_success
 
             # Merge LLM analysis with existing result
             result["llm_analysis"] = llm_result
-            result["success"] = llm_result.get("success", result.get("success", False))
-            result["success_score"] = llm_result.get("confidence", 0.0)
+            result["success"] = final_success
+            result["success_score"] = llm_confidence
             result["success_reason"] = "llm_analysis"
 
             # Add LLM-generated evidence and feedback
             result["success_indicators"]["llm_evidence"] = llm_result.get("evidence", [])
             result["success_indicators"]["llm_reasoning"] = llm_result.get("reasoning", "")
+            result["success_indicators"]["llm_code_correctness"] = code_correct
+            result["success_indicators"]["llm_failure_type"] = failure_type
 
-            if not llm_result.get("success"):
+            if not final_success:
                 result["failure_analysis"] = {
                     "reasons": llm_result.get("failure_reasons", []),
                     "suggestions": llm_result.get("suggested_improvements", []),
+                    "failure_type": failure_type,
                 }
 
             self.logger.info(
                 "llm_validation_complete",
-                success=result["success"],
-                confidence=result["success_score"],
+                success=final_success,
+                confidence=llm_confidence,
                 method="llm",
+                failure_type=failure_type,
+                code_correct=code_correct,
+                llm_raw_success=llm_success,
+                basic_success=basic_success,
             )
 
             return result
@@ -890,6 +1194,52 @@ class ValidatorAgent(BaseAgent):
         score += min(0.15, evidence_count * 0.05)
 
         return min(1.0, score)
+
+    def _save_exploit_for_inspection(
+        self,
+        cve_id: str,
+        exploit: dict,
+        workflow_id: Optional[str] = None,
+        vuln_type: Optional[str] = None,
+    ) -> None:
+        """
+        Persist the exploit code and metadata to debug_exploits/ for every run.
+
+        Files written:
+          debug_exploits/<cve_id>/<timestamp>_<workflow_id[:8]>/exploit.<ext>
+          debug_exploits/<cve_id>/<timestamp>_<workflow_id[:8]>/metadata.json
+        """
+        try:
+            ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
+            short_wf = (workflow_id or "noid")[:8]
+            run_dir = Path("debug_exploits") / cve_id / f"{ts}_{short_wf}"
+            run_dir.mkdir(parents=True, exist_ok=True)
+
+            # Write the exploit source file
+            language = exploit.get("language", "python")
+            ext = {"python": "py", "bash": "sh"}.get(language, language)
+            code = exploit.get("code", "")
+            exploit_file = run_dir / f"exploit.{ext}"
+            exploit_file.write_text(code, encoding="utf-8")
+
+            # Write metadata (everything except the raw code to keep it readable)
+            meta = {k: v for k, v in exploit.items() if k != "code"}
+            meta["cve_id"] = cve_id
+            meta["workflow_id"] = workflow_id
+            meta["vuln_type"] = vuln_type
+            meta["saved_at"] = ts
+            (run_dir / "metadata.json").write_text(
+                json.dumps(meta, indent=2, default=str), encoding="utf-8"
+            )
+
+            self.logger.info(
+                "exploit_saved_for_inspection",
+                path=str(run_dir),
+                cve_id=cve_id,
+                lines=len(code.splitlines()),
+            )
+        except Exception as exc:
+            self.logger.warning("exploit_save_failed", error=str(exc))
 
     async def _install_python_dependencies(self, container, dependencies: list):
         """Install Python dependencies in container."""

@@ -293,6 +293,20 @@ class AgentSettings(BaseSettings):
     # Timeouts
     agent_timeout: int = Field(default=600, description="Agent timeout in seconds")
 
+    # Agentic exploit generation (two-tier architecture)
+    enable_agentic_generation: bool = Field(
+        default=True,
+        description="Use multi-turn agentic LLM loop for exploit generation",
+    )
+    agentic_max_steps: int = Field(
+        default=15,
+        description="Max LLM turns per inner agentic loop session",
+    )
+    agentic_total_timeout: int = Field(
+        default=600,
+        description="Total timeout (seconds) for one agentic session",
+    )
+
     # Observability
     enable_langsmith: bool = Field(default=False, description="Enable LangSmith tracing")
     langsmith_api_key: Optional[str] = Field(default=None, description="LangSmith API key")

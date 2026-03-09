@@ -30,9 +30,38 @@ You will receive:
 3. The exploit code that was executed
 4. The execution output (stdout, stderr, exit code)
 5. Any monitoring data (network traffic, filesystem changes, process activity)
+6. The execution environment context (isolated Docker container, target URL)
+
+## Critical guidance on exit codes
+Many PoC exploit scripts exit with code 1 (or another non-zero value) even when the attack
+succeeded — for example, because the script uses a simple sys.exit(1) fallthrough, because
+Python raised a harmless exception after printing the result, or because argparse was called
+incorrectly. NEVER treat a non-zero exit code alone as proof of failure.
+Equally, NEVER treat exit code 0 alone as proof of success — many exploit scripts exit 0
+after completing their loop even when they found nothing.
+The ONLY reliable evidence of success is the CONTENT of stdout/stderr — specifically data
+that the vulnerable TARGET system produced, NOT strings the exploit script printed about itself:
+  - For path_traversal: actual file lines from the target: "root:x:0:0:", "daemon:x:",
+    "/bin/bash", "nologin" — i.e. real /etc/passwd or file content in the output
+  - For sqli: database names, table data, version strings extracted from the DB
+  - For rce/command_injection: real command output: uid=0(root), hostname, directory listings
+  - For xss: the injected payload appearing verbatim in the server response body
+  - For ssrf: cloud metadata body, internal service response content
+  - For deserialization: evidence that the payload executed — command output (id, whoami),
+    a new file created on the target (e.g. /tmp/pwned), or an exception that leaks
+    deserialization internals (java.lang, org.apache.commons, etc.)
+A non-zero exit code combined with clear target-produced output in stdout → success = true.
+An exit code of 0 with no target-produced output → success = false.
+
+⚠ IMPORTANT: strings the exploit script printed about ITSELF — "EXPLOITATION SUCCESSFUL",
+"SUCCESS", "EXPLOITED", "PWNED", "Vulnerable", "[+] SUCCESS" — are NOT evidence of success.
+They only mean the exploit's own detection logic fired, which may be wrong or over-optimistic.
+You MUST find actual server/system output to call it a success.
 
 Your analysis should:
-- Determine if the exploit successfully demonstrated the vulnerability
+- Determine if the exploit successfully demonstrated the vulnerability based on OUTPUT CONTENT
+- Assess whether the exploit CODE correctly implements the right attack technique (independent of reachability)
+- Classify the failure type if the exploit did not succeed
 - Identify specific evidence of success or failure
 - Provide a confidence score (0.0-1.0)
 - Explain your reasoning clearly
@@ -42,6 +71,8 @@ Output your analysis as JSON with the following structure:
 {
     "success": true/false,
     "confidence": 0.0-1.0,
+    "code_correctness": true/false,
+    "failure_type": "connection_error|exploit_code_error|target_response_error|environment_issue|none",
     "evidence": ["list of evidence points"],
     "reasoning": "detailed explanation",
     "success_indicators": ["specific indicators found"],
@@ -49,7 +80,20 @@ Output your analysis as JSON with the following structure:
     "suggested_improvements": ["actionable suggestions"]
 }
 
-Be thorough but concise. Focus on concrete evidence, not speculation."""
+Key definitions:
+- "success": true ONLY when stdout/stderr contains actual data that the TARGET system produced
+  (file contents, database rows, command output, reflected payload, internal service response, etc.).
+  See "Critical guidance on exit codes" above — self-reported strings are never sufficient.
+- "code_correctness": true when the exploit code implements the correct attack technique for
+  the vulnerability type, even if the target was unreachable.
+- "failure_type": classify WHY the exploit failed —
+    "connection_error"      = target host was unreachable or refused connection,
+    "exploit_code_error"    = the exploit script itself raised an unhandled exception or logic error,
+    "target_response_error" = target responded but did not trigger the vulnerability,
+    "environment_issue"     = infrastructure problem (missing dependency, wrong container, etc.),
+    "none"                  = exploit succeeded.
+
+Be thorough but concise. Focus on concrete output evidence, not the exit code."""
 
     def __init__(self, config: Optional[LLMConfig] = None):
         """Initialize LLM validator."""
@@ -74,6 +118,7 @@ Be thorough but concise. Focus on concrete evidence, not speculation."""
         stderr: str,
         exit_code: int,
         monitoring_data: Optional[Dict[str, Any]] = None,
+        target_url: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Analyze exploit execution result using LLM.
@@ -105,6 +150,7 @@ Be thorough but concise. Focus on concrete evidence, not speculation."""
             stderr=stderr,
             exit_code=exit_code,
             monitoring_data=monitoring_data,
+            target_url=target_url,
         )
 
         self.logger.info(
@@ -155,45 +201,122 @@ Be thorough but concise. Focus on concrete evidence, not speculation."""
         stderr: str,
         exit_code: int,
         monitoring_data: Optional[Dict[str, Any]] = None,
+        target_url: Optional[str] = None,
     ) -> str:
-        """Build the analysis prompt for LLM."""
+        """Build the analysis prompt for LLM.
 
-        # Truncate long outputs
-        stdout_display = stdout[:2000] if len(stdout) > 2000 else stdout
-        stderr_display = stderr[:2000] if len(stderr) > 2000 else stderr
-        code_display = exploit_code[:1500] if len(exploit_code) > 1500 else exploit_code
+        The LLM receives the full execution picture so it can reason about
+        success without relying on magic keyword strings.  Limits are generous
+        (4 000 chars for stdout/stderr, 3 000 for code) to avoid truncating
+        meaningful evidence.
+        """
+        # Provide as much output as the context window can afford
+        stdout_display = stdout[:4000] + ("\n...[truncated]" if len(stdout) > 4000 else "")
+        stderr_display = stderr[:4000] + ("\n...[truncated]" if len(stderr) > 4000 else "")
+        code_display = exploit_code[:3000] + ("\n...[truncated]" if len(exploit_code) > 3000 else "")
+        description_display = description[:800] + ("..." if len(description) > 800 else "")
 
+        # Summarise monitoring data concisely instead of dumping raw dicts
         monitoring_section = ""
         if monitoring_data:
-            monitoring_section = f"""
-## Monitoring Data
+            net = monitoring_data.get("network_traffic") or {}
+            fs = monitoring_data.get("filesystem_changes") or {}
+            procs = monitoring_data.get("process_activity") or {}
+            enhanced = monitoring_data.get("enhanced_evidence") or {}
+            monitoring_lines = ["## Monitoring Data"]
 
-Network Traffic:
-{monitoring_data.get('network_traffic', 'Not available')}
+            if net:
+                captured = net.get("captured", False)
+                pkts = net.get("packet_count", 0)
+                monitoring_lines.append(
+                    f"Network: {'captured' if captured else 'not captured'}"
+                    + (f", {pkts} packets" if captured and pkts else "")
+                )
+                # Include tcpdump textual summary when available
+                net_summary = net.get("summary", "")
+                if net_summary:
+                    monitoring_lines.append(f"Network summary: {net_summary[:300]}")
 
-Filesystem Changes:
-{monitoring_data.get('filesystem_changes', 'Not available')}
+            if fs:
+                total = fs.get("total_changes", 0)
+                new_files = fs.get("new_files", [])
+                modified = fs.get("modified_files", [])
+                deleted = fs.get("deleted_files", [])
+                monitoring_lines.append(
+                    f"Filesystem: {total} change(s)"
+                    + (f", new: {new_files[:5]}" if new_files else "")
+                    + (f", modified: {modified[:3]}" if modified else "")
+                    + (f", deleted: {deleted[:3]}" if deleted else "")
+                )
 
-Process Activity:
-{monitoring_data.get('process_activity', 'Not available')}
-"""
+            if procs:
+                new_p = procs.get("total_new", 0)
+                all_cmds = [p.get("command", "")[:60] for p in procs.get("new_processes", [])[:5]]
+                monitoring_lines.append(
+                    f"Processes: {new_p} new"
+                    + (f", commands: {all_cmds}" if all_cmds else "")
+                )
 
-        prompt = f"""Analyze the following exploit execution and determine if it successfully demonstrated the vulnerability.
+            # Enhanced evidence: interpreted signals from EnhancedValidator
+            if enhanced:
+                flags = []
+                if enhanced.get("network_activity_detected"):
+                    flags.append("network_activity_detected")
+                if enhanced.get("filesystem_modified"):
+                    flags.append("filesystem_modified")
+                if enhanced.get("new_processes_spawned"):
+                    flags.append("new_processes_spawned")
+                suspicious = enhanced.get("suspicious_indicators", [])
+                if flags or suspicious:
+                    monitoring_lines.append(
+                        f"Enhanced signals: {', '.join(flags)}"
+                        + (f" | indicators: {suspicious[:6]}" if suspicious else "")
+                    )
 
+            if len(monitoring_lines) > 1:  # more than just the header
+                monitoring_section = "\n".join(monitoring_lines) + "\n"
+
+        # Detect connection-failure signals and surface them explicitly
+        combined_output = (stdout + stderr).lower()
+        connection_failure_hints = any(kw in combined_output for kw in [
+            "connection refused", "connectionerror", "max retries exceeded",
+            "failed to connect", "name or service not known",
+            "network is unreachable", "timed out",
+        ])
+        env_note = ""
+        if connection_failure_hints:
+            env_note = (
+                "⚠ Connection-failure signals detected in the output. "
+                "The exploit container may not have been able to reach the target. "
+                "Set failure_type='connection_error' and evaluate code_correctness "
+                "independently of reachability.\n"
+            )
+
+        target_line = f"Target URL: {target_url}" if target_url else "Target URL: not provided"
+
+        prompt = f"""Analyze the following exploit execution and determine whether it successfully demonstrated the vulnerability.
+
+## Execution Environment
+Container: python:3.11-slim (isolated Docker container)
+{target_line}
+Note: A response-capture shim was automatically injected before the exploit ran. It intercepts
+requests, urllib, httpx, and aiohttp — so every HTTP response the exploit made was captured
+regardless of whether the exploit chose to print it. Any lines in stdout starting with "[HTTP]",
+"[RESPONSE BODY]", or "[END RESPONSE]" were printed by the shim (not the exploit code) and
+contain the raw server response body. These are PRIMARY EVIDENCE — treat the content between
+"[RESPONSE BODY]" and "[END RESPONSE]" as the actual target response.
+{env_note}
 ## Vulnerability Information
-
 CVE ID: {cve_id}
 Vulnerability Type: {vulnerability_type}
-Description: {description[:500]}...
+Description: {description_display}
 
 ## Exploit Code
-
 ```python
 {code_display}
 ```
 
 ## Execution Results
-
 Exit Code: {exit_code}
 
 Standard Output:
@@ -206,17 +329,33 @@ Standard Error:
 {stderr_display}
 ```
 {monitoring_section}
+## Instructions
 
-## Task
+Read the RAW CONTENT of stdout/stderr and answer these questions:
 
-Based on the vulnerability type, description, exploit code, and execution results, determine:
-1. Did the exploit successfully demonstrate the vulnerability?
-2. What specific evidence supports your conclusion?
-3. How confident are you in this assessment?
-4. If it failed, why did it fail?
-5. What improvements would help?
+1. Does the output contain concrete exploitation evidence FROM THE TARGET?
+   You are looking for actual data that the vulnerable server leaked or the command
+   that ran — NOT for strings the exploit script printed about itself.
 
-Provide your analysis in JSON format as specified in the system prompt."""
+   Examples of conclusive evidence (not exhaustive):
+   - path_traversal    → actual file lines from the target: "root:x:0:0:", "daemon:x:", etc.
+   - sqli              → database names, table data, version strings extracted from the DB
+   - rce               → real command output: uid=0(root), hostname, directory listings
+   - xss               → the injected payload appearing verbatim in the server response body
+   - ssrf              → cloud metadata body, internal service response content
+   - deserialization   → command output (id/whoami), created files, or deserialization stack trace
+
+   ⚠ Self-reported strings like "EXPLOITATION SUCCESSFUL", "SUCCESS", "Vulnerable",
+   or "PWNED" that the exploit ITSELF printed are NOT evidence — they only mean the
+   exploit's own detection logic fired, which may be wrong or over-optimistic.
+   Require actual server/system output to call it a success.
+
+2. Is the exploit code structurally correct for the vulnerability type?
+3. If it failed, what is the failure type?
+4. How confident are you? (0.0–1.0)
+5. What specific improvements would make it succeed?
+
+Respond in JSON format as specified in the system prompt."""
 
         return prompt
 
@@ -280,9 +419,32 @@ Provide your analysis in JSON format as specified in the system prompt."""
 
     def _validate_result(self, result: Dict[str, Any]) -> Dict[str, Any]:
         """Validate and normalize the LLM result."""
-        # Ensure required fields
-        if "success" not in result:
-            result["success"] = False
+        # Normalize success to bool (guards against "true"/"false" strings or integers)
+        result["success"] = bool(result.get("success", False))
+
+        # Normalize code_correctness to bool
+        result["code_correctness"] = bool(result.get("code_correctness", False))
+
+        # Normalise failure_type: map common LLM paraphrases to canonical values,
+        # then fall back to "unknown" rather than the more presumptive "exploit_code_error".
+        valid_failure_types = {
+            "connection_error", "exploit_code_error",
+            "target_response_error", "environment_issue", "none", "unknown",
+        }
+        raw_ft = str(result.get("failure_type", "")).lower().strip()
+        if raw_ft in valid_failure_types:
+            result["failure_type"] = raw_ft
+        elif any(kw in raw_ft for kw in ("connection", "refused", "unreachable", "network", "timeout")):
+            result["failure_type"] = "connection_error"
+        elif any(kw in raw_ft for kw in ("environment", "infra", "container", "dependency", "missing")):
+            result["failure_type"] = "environment_issue"
+        elif any(kw in raw_ft for kw in ("response", "status", "target", "server")):
+            result["failure_type"] = "target_response_error"
+        elif any(kw in raw_ft for kw in ("code", "exception", "syntax", "logic", "error", "script")):
+            result["failure_type"] = "exploit_code_error"
+        else:
+            # Cannot determine reason — keep ambiguous so hybrid logic gives benefit of doubt
+            result["failure_type"] = "none" if result["success"] else "unknown"
 
         if "confidence" not in result:
             result["confidence"] = 0.5 if result["success"] else 0.0
@@ -318,29 +480,29 @@ Provide your analysis in JSON format as specified in the system prompt."""
         exit_code: int,
         vulnerability_type: str,
     ) -> Dict[str, Any]:
-        """
-        Fallback to rule-based validation if LLM fails.
+        """Offline rule-based validation used ONLY when the LLM is unavailable.
 
-        This is a simplified version for when LLM is unavailable.
+        Looks for actual exploitation evidence in the output — data that the TARGET
+        produced (file contents, command output, DB data) — rather than self-reported
+        success strings printed by the exploit script itself.
         """
         self.logger.warning("using_fallback_validation")
 
-        # Basic success keywords
-        success_keywords = [
-            "SUCCESS", "SUCCESSFUL", "EXPLOITATION SUCCESSFUL",
-            "EXPLOITED", "PWNED", "VULNERABLE",
-        ]
-
-        # Type-specific keywords
+        # Evidence keywords: things the TARGET would produce, not the exploit script.
+        # Generic "SUCCESS"/"PWNED" strings are intentionally excluded.
         type_keywords = {
-            "path_traversal": ["root:x:", "/etc/passwd", "file contents"],
-            "sqli": ["sql", "database", "union", "select"],
-            "xss": ["<script>", "alert(", "xss executed"],
-            "rce": ["uid=", "root", "command executed"],
-            "ssrf": ["internal", "metadata", "169.254.169.254"],
+            "path_traversal": ["root:x:", "daemon:x:", "bin:x:", "/etc/passwd", "nobody:x:"],
+            "sqli": ["information_schema", "table_name", "column_name",
+                     "root@localhost", "mysql>", "syntax error"],
+            "xss": ["<script>", "onerror=", "document.cookie", "alert("],
+            "rce": ["uid=0", "uid=", "root:", "www-data", "/bin/bash", "/bin/sh",
+                    "total 0", "drwxr"],
+            "ssrf": ["169.254.169.254", "ami-id", "instance-id", "ec2",
+                     "metadata", "internal"],
+            "deserialization": ["java.lang", "ysoserial", "gadget", "payload executed"],
         }
 
-        keywords = success_keywords + type_keywords.get(vulnerability_type, [])
+        keywords = type_keywords.get(vulnerability_type, [])
 
         # Check for keywords
         found_keywords = []
@@ -356,9 +518,24 @@ Provide your analysis in JSON format as specified in the system prompt."""
         success = (exit_code == 0 or len(found_keywords) > 0) and len(errors_found) < 3
         confidence = min(0.7, len(found_keywords) * 0.2 + (0.3 if exit_code == 0 else 0))
 
+        # Classify failure type for fallback path
+        connection_signals = ["connection refused", "connectionerror", "max retries exceeded",
+                              "failed to connect", "network is unreachable"]
+        failure_type = "none"
+        if not success:
+            combined = (stdout + stderr).lower()
+            if any(sig in combined for sig in connection_signals):
+                failure_type = "connection_error"
+            elif errors_found:
+                failure_type = "exploit_code_error"
+            else:
+                failure_type = "target_response_error"
+
         return {
             "success": success,
             "confidence": confidence,
+            "code_correctness": exit_code == 0 or len(found_keywords) > 0,
+            "failure_type": failure_type,
             "evidence": found_keywords,
             "reasoning": f"Fallback rule-based validation. Found {len(found_keywords)} success indicators.",
             "success_indicators": found_keywords,
