@@ -29,6 +29,7 @@ from src.orchestration.workflow import (
     WorkflowTransition,
 )
 from src.utils.exceptions import OrchestrationException
+from src.utils.pipeline_trace import create_trace, flush as flush_trace, record as trace_record
 
 # Import target management and exploit wrapping utilities
 try:
@@ -186,6 +187,9 @@ class Orchestrator(BaseAgent):
                 cve_id=cve_id,
                 metadata=message.payload.get("metadata", {}),
             )
+
+            # Create pipeline trace for debugging (agentic tool calls, refinement loops)
+            create_trace(cve_id=cve_id, workflow_id=workflow_id)
 
             # Create state machine
             state_machine = WorkflowStateMachine(context)
@@ -398,6 +402,10 @@ class Orchestrator(BaseAgent):
                 state_machine.context.metadata["last_session_summary"] = session_summary
                 generation_data["session_summary"] = session_summary
 
+            # Preserve target_unreachable flag for refinement short-circuit
+            if message.payload.get("target_unreachable"):
+                generation_data["target_unreachable"] = True
+
             state_machine.transition(
                 WorkflowTransition.GENERATE_SUCCESS,
                 result=generation_data,
@@ -407,6 +415,16 @@ class Orchestrator(BaseAgent):
 
         elif current_state == WorkflowState.VALIDATING:
             validation_result = message.payload.get("validation_result", message.payload)
+
+            # Record validation for pipeline trace
+            trace_record(
+                state_machine.context.workflow_id,
+                "validation_result",
+                success=validation_result.get("success", False),
+                failure_type=validation_result.get("evidence", {}).get("failure_type", ""),
+                stdout_preview=(validation_result.get("logs", "") or "")[:500],
+                reasoning=(validation_result.get("evidence", {}).get("reasoning", "") or "")[:300],
+            )
 
             if validation_result.get("success"):
                 # Validation succeeded
@@ -481,6 +499,14 @@ class Orchestrator(BaseAgent):
                 # Max retries exceeded, fail workflow
                 state_machine.transition(WorkflowTransition.CANCEL)
                 await self._store_workflow(state_machine.context)
+                # Flush pipeline trace so user gets debug info even on failure
+                trace_path = flush_trace(state_machine.context.workflow_id)
+                if trace_path:
+                    self.logger.info(
+                        "pipeline_trace_written_on_failure",
+                        workflow_id=state_machine.context.workflow_id,
+                        path=str(trace_path),
+                    )
 
     async def _start_analysis(self, state_machine: WorkflowStateMachine) -> None:
         """Start analysis phase with AnalyzerAgent."""
@@ -897,19 +923,98 @@ class Orchestrator(BaseAgent):
             await self._start_reporting(state_machine)
             return
 
+        # Short-circuit: if the LLM validator says the code is correct but
+        # the failure is a connection/infrastructure issue, don't waste
+        # refinement iterations — the exploit is done, the infra is broken.
+        evidence = validation_result.get("evidence", {})
+        failure_type = (
+            evidence.get("failure_type", "")
+            or validation_result.get("failure_type", "")
+        )
+        code_correct = evidence.get("code_correct", False) or evidence.get("code_correctness", False)
+        is_infra_failure = failure_type in (
+            "connection_error", "infrastructure", "dns_failure", "network_error",
+        )
+        if code_correct and is_infra_failure:
+            self.logger.warning(
+                "exploit_correct_but_infra_failure_skipping_refinement",
+                workflow_id=state_machine.context.workflow_id,
+                failure_type=failure_type,
+            )
+            state_machine.context.metadata["skip_reason"] = (
+                "Exploit code assessed as correct by LLM validator; "
+                f"failure was infrastructure ({failure_type}), not exploit logic."
+            )
+            await self._start_reporting(state_machine)
+            return
+
+        # Also short-circuit if the generation result itself flagged infra
+        gen_result = state_machine.context.generation_result or {}
+        exploit_meta = gen_result.get("exploit", {})
+        if (exploit_meta.get("confirmed_working") is False
+                and gen_result.get("target_unreachable")):
+            self.logger.warning(
+                "target_unreachable_during_generation_skipping_refinement",
+                workflow_id=state_machine.context.workflow_id,
+            )
+            state_machine.context.metadata["skip_reason"] = (
+                "Target was unreachable during generation; exploit written "
+                "from CVE knowledge. Refinement cannot help without connectivity."
+            )
+            await self._start_reporting(state_machine)
+            return
+
         # Get current iteration
         iteration = state_machine.context.metadata.get("refinement_iteration", 0)
         max_iterations = settings.validation.max_refinement_iterations
 
-        if iteration >= max_iterations:
+        # -- Adaptive budget scaler for iteration-aware thresholds ----------
+        from src.agents.specialized_exploits.budget_scaler import BudgetScaler
+        _scaler = BudgetScaler(
+            max_steps=settings.agent.agentic_max_steps,
+            max_iterations=max_iterations,
+        )
+
+        # -- Soft / hard iteration cap (Issue 7) ---------------------------
+        hard_max = max_iterations + 2  # absolute ceiling
+        if iteration >= hard_max:
             self.logger.warning(
-                "max_refinement_iterations_reached",
+                "hard_max_refinement_reached",
                 iterations=iteration,
-                max=max_iterations,
+                hard_max=hard_max,
                 workflow_id=state_machine.context.workflow_id,
             )
             await self._start_reporting(state_machine)
             return
+
+        if iteration >= max_iterations:
+            # Beyond soft cap: only continue if strong dimensional improvement
+            dim_scores = state_machine.context.metadata.get("dimensional_scores", [])
+            extend = False
+            if len(dim_scores) >= 2:
+                try:
+                    from src.agents.specialized_exploits.feedback_loop.models import DimensionalScore
+                    prev_ds = DimensionalScore.from_dict(dim_scores[-2])
+                    curr_ds = DimensionalScore.from_dict(dim_scores[-1])
+                    extend = curr_ds.any_improvement(prev_ds, threshold=0.10)
+                except Exception:
+                    pass
+            if extend:
+                self.logger.info(
+                    "extending_refinement_beyond_soft_max",
+                    iteration=iteration,
+                    soft_max=max_iterations,
+                    hard_max=hard_max,
+                )
+            else:
+                self.logger.warning(
+                    "max_refinement_iterations_reached",
+                    iterations=iteration,
+                    max=max_iterations,
+                    workflow_id=state_machine.context.workflow_id,
+                )
+                await self._start_reporting(state_machine)
+                return
 
         # Calculate improvement score for plateau detection
         improvement_scores = state_machine.context.metadata.get("improvement_scores", [])
@@ -917,21 +1022,47 @@ class Orchestrator(BaseAgent):
         improvement_scores.append(current_score)
         state_machine.context.metadata["improvement_scores"] = improvement_scores
 
-        # Check for plateau (no improvement in last 3 iterations)
+        # -- Adaptive plateau detection (Issues 6 & 9) ---------------------
+        # Thresholds are lenient early (keep trying) and strict late (stop wasting).
         if len(improvement_scores) >= 3:
             recent_scores = improvement_scores[-3:]
             variance = max(recent_scores) - min(recent_scores)
-            min_improvement = settings.validation.feedback_min_improvement
+            adaptive_threshold = min(
+                _scaler.improvement_threshold(iteration),
+                settings.validation.feedback_min_improvement,
+            )
 
-            if variance < min_improvement:
-                self.logger.info(
-                    "plateau_detected_stopping_refinement",
-                    scores=recent_scores,
-                    variance=variance,
-                    threshold=min_improvement,
-                )
-                await self._start_reporting(state_machine)
-                return
+            if variance < adaptive_threshold:
+                # Before stopping, check if dimensional scores show improvement
+                dim_scores = state_machine.context.metadata.get("dimensional_scores", [])
+                has_dimensional_improvement = False
+                if len(dim_scores) >= 2:
+                    try:
+                        from src.agents.specialized_exploits.feedback_loop.models import DimensionalScore
+                        prev_ds = DimensionalScore.from_dict(dim_scores[-2])
+                        curr_ds = DimensionalScore.from_dict(dim_scores[-1])
+                        adaptive_dim = _scaler.dimensional_threshold(iteration)
+                        has_dimensional_improvement = curr_ds.any_improvement(prev_ds, threshold=adaptive_dim)
+                    except Exception:
+                        pass
+
+                if has_dimensional_improvement:
+                    self.logger.info(
+                        "scalar_plateau_but_dimensional_improvement",
+                        scores=recent_scores,
+                        variance=variance,
+                        adaptive_threshold=adaptive_threshold,
+                        continuing=True,
+                    )
+                else:
+                    self.logger.info(
+                        "plateau_detected_stopping_refinement",
+                        scores=recent_scores,
+                        variance=variance,
+                        threshold=adaptive_threshold,
+                    )
+                    await self._start_reporting(state_machine)
+                    return
 
         # Increment iteration counter
         iteration += 1
@@ -958,6 +1089,19 @@ class Orchestrator(BaseAgent):
             max=max_iterations,
             current_score=current_score,
             history_length=len(refinement_history),
+        )
+
+        # Record refinement start for pipeline trace (includes adaptive thresholds)
+        trace_record(
+            state_machine.context.workflow_id,
+            "refinement_start",
+            iteration=iteration,
+            max_iterations=max_iterations,
+            hard_max=max_iterations + 2,
+            current_score=current_score,
+            error_type=attempt_summary.get("error_type", ""),
+            adaptive_improvement_threshold=round(_scaler.improvement_threshold(iteration), 3),
+            adaptive_dimensional_threshold=round(_scaler.dimensional_threshold(iteration), 3),
         )
 
         # Find generator agent
@@ -1003,6 +1147,38 @@ class Orchestrator(BaseAgent):
         last_summary = state_machine.context.metadata.get("last_session_summary")
         if last_summary:
             refinement_payload["session_summary"] = last_summary
+
+        # Compute and store dimensional score for plateau detection
+        tool_history = (
+            last_summary.get("tool_call_history", [])
+            if isinstance(last_summary, dict) and last_summary
+            else []
+        )
+        if tool_history:
+            try:
+                from src.agents.specialized_exploits.feedback_loop.llm_failure_analyzer import LLMFailureAnalyzer
+                dim_scorer = LLMFailureAnalyzer()
+                analysis_result = state_machine.context.analysis_result or {}
+                dim_score = dim_scorer.score_dimensions(
+                    tool_history=tool_history,
+                    cve_id=state_machine.context.cve_id,
+                    vulnerability_type=analysis_result.get("vulnerability_type", ""),
+                    cve_description=analysis_result.get("description", ""),
+                    validation_output=validation_result.get("logs", ""),
+                )
+                if dim_score:
+                    dim_scores = state_machine.context.metadata.get("dimensional_scores", [])
+                    dim_scores.append(dim_score.to_dict())
+                    state_machine.context.metadata["dimensional_scores"] = dim_scores
+                    vuln_type = analysis_result.get("vulnerability_type", "default")
+                    self.logger.info(
+                        "dimensional_score_stored",
+                        composite=f"{dim_score.composite_for_vuln_type(vuln_type):.2f}",
+                        vuln_type=vuln_type,
+                        weakest=dim_score.weakest_dimension()[0],
+                    )
+            except Exception as exc:
+                self.logger.debug("dimensional_scoring_skipped", error=str(exc))
 
         request = create_request(
             sender=self.agent_id,
@@ -1232,6 +1408,19 @@ class Orchestrator(BaseAgent):
         This is important for long-running systems to prevent memory leaks.
         """
         try:
+            # Flush pipeline trace to file (agentic tool calls, refinement loops)
+            trace_path = flush_trace(workflow_id)
+            if trace_path:
+                self.logger.info(
+                    "pipeline_trace_written",
+                    workflow_id=workflow_id,
+                    path=str(trace_path),
+                )
+                # Store in workflow context so pipeline can surface it to user
+                state_machine = self._active_workflows.get(workflow_id)
+                if state_machine:
+                    state_machine.context.metadata["pipeline_trace_path"] = str(trace_path)
+                    await self._store_workflow(state_machine.context)
             # Find generator agents and clean up their workflow state
             generator_agents = await self.agent_registry.find_agent_by_capability(
                 ActionType.GENERATE_EXPLOIT.value

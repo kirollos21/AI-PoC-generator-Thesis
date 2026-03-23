@@ -46,6 +46,35 @@ class AnalysisResult(BaseModel):
     exploit_strategy: str = Field(description="Recommended exploit strategy")
     code_analysis: Optional[str] = Field(default=None)
     confidence_score: float = Field(ge=0.0, le=1.0, description="Confidence 0-1")
+    # Fields consumed by agentic_generator and generator_agent prompts
+    vulnerable_parameter: Optional[str] = Field(
+        default=None,
+        description=(
+            "Exact HTTP header name, query parameter name, or request body field "
+            "that carries the attack payload — e.g. 'Accept header', '?file= query param', "
+            "'POST body: data field'. Be as specific as possible."
+        ),
+    )
+    entry_points: list[str] = Field(
+        default_factory=list,
+        description="Specific URLs, routes, or endpoints that are exploitable",
+    )
+    vulnerability_description: Optional[str] = Field(
+        default=None,
+        description=(
+            "Human-readable description of the vulnerability suitable for exploit code "
+            "generation — includes what the bug is, how it is triggered, and what the "
+            "attacker can achieve."
+        ),
+    )
+    affected_components: list[str] = Field(
+        default_factory=list,
+        description="Affected software components, libraries, or modules",
+    )
+    recommendations: list[str] = Field(
+        default_factory=list,
+        description="Exploitation recommendations / things to try",
+    )
 
 
 class AnalyzerAgent(BaseAgent):
@@ -281,12 +310,19 @@ class AnalyzerAgent(BaseAgent):
                     )
                 analysis = await self._analyze_with_llm(cve_data)
 
+            # Guarantee vulnerability_description is always populated — it is
+            # consumed in multiple places in generator_agent and agentic_generator.
+            if not analysis.vulnerability_description:
+                analysis.vulnerability_description = cve_data.get("description", "")
+
             self.logger.info(
                 "vulnerability_analyzed",
                 cve_id=cve_id,
                 vulnerability_type=analysis.vulnerability_type,
                 confidence=analysis.confidence_score,
                 analysis_method="vffinder" if self.vffinder and (source_code or source_files) else "llm",
+                has_vulnerable_parameter=bool(analysis.vulnerable_parameter),
+                has_entry_points=bool(analysis.entry_points),
             )
 
             return message.create_response(
@@ -584,6 +620,28 @@ class AnalyzerAgent(BaseAgent):
         exploit_strategy = "\n\n".join(exploit_strategy_parts) if exploit_strategy_parts else \
                           vf_result.get("exploit_strategy", "Exploit strategy based on VFFinder analysis")
 
+        # Derive vulnerable_parameter from VFFinder's attack_vector string
+        # (e.g. "via the Accept header" → "Accept header")
+        vf_vulnerable_param: Optional[str] = None
+        av_lower = attack_vector_str.lower()
+        if "accept header" in av_lower:
+            vf_vulnerable_param = "Accept header"
+        elif "content-type" in av_lower:
+            vf_vulnerable_param = "Content-Type header"
+        elif "query param" in av_lower or "get param" in av_lower:
+            # Try to extract param name from the string
+            import re as _re
+            m = _re.search(r"['\"](\w+)['\"]", attack_vector_str)
+            vf_vulnerable_param = f"?{m.group(1)}= query parameter" if m else "query parameter"
+        elif attack_vector_str:
+            # Fall back to the first sentence of the attack vector string
+            vf_vulnerable_param = attack_vector_str.split(".")[0][:120]
+
+        # Entry points: use VFFinder's entry_points field if present
+        vf_entry_points = vf_result.get("entry_points", [])
+        if not vf_entry_points and matched_functions:
+            vf_entry_points = [f"function: {fn}" for fn in matched_functions[:5]]
+
         # Create AnalysisResult
         return AnalysisResult(
             vulnerability_type=vf_result.get("vulnerability_type", cve_data.get("vulnerability_type", "unknown")),
@@ -596,6 +654,11 @@ class AnalyzerAgent(BaseAgent):
             code_analysis=f"VFFinder Analysis: {len(matched_functions)} functions matched, "
                          f"confidence: {vf_result.get('confidence_score', 0):.2f}",
             confidence_score=vf_result.get("confidence_score", 0.5),
+            vulnerable_parameter=vf_vulnerable_param or vf_result.get("vulnerable_parameter"),
+            entry_points=vf_entry_points,
+            vulnerability_description=cve_data.get("description", ""),
+            affected_components=vulnerable_components[:10],
+            recommendations=vf_result.get("recommendations", []),
         )
 
     async def _analyze_with_llm(self, cve_data: dict) -> AnalysisResult:
@@ -633,11 +696,16 @@ Severity: {severity}
 CWE: {cwe_id}
 
 Provide a comprehensive analysis including:
-1. Attack vectors and entry points
-2. Exploitable functions or components
-3. Input validation gaps
-4. Exploit strategy recommendations
-5. Your confidence in the analysis (0-1)"""),
+1. Attack vectors and entry points (specific URLs/routes).
+2. Exploitable functions or components.
+3. Input validation gaps.
+4. Exploit strategy recommendations.
+5. Your confidence in the analysis (0-1).
+6. vulnerable_parameter: Identify the EXACT HTTP header name (e.g. "Accept header"), query parameter name (e.g. "?file= query param"), or request body field that carries the attack payload. Be as specific as possible — this field is critical for exploit generation.
+7. entry_points: List specific exploitable URLs or routes (e.g. "/robots.txt", "/api/v1/files").
+8. vulnerability_description: Write a concise description of the vulnerability suitable for exploit code generation, explaining what the bug is, how it is triggered, and what the attacker can achieve.
+9. affected_components: List affected software components, libraries, or modules.
+10. recommendations: List actionable exploitation recommendations (specific techniques, encoding, depth variations, etc.)."""),
         ])
 
         chain = prompt | self.llm_client | parser

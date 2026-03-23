@@ -30,11 +30,10 @@ class TargetManager:
     TARGET_CONFIGS = {
         "path_traversal": {
             "name": "rails-vuln-target",  # Alias name for network
-            "build_path": "vulhub/rails/CVE-2019-5418",
-            "compose_service": "web",  # Service name in docker-compose
+            "image": "superkmar/rails-cve-2019-5418:latest",
             "port": 3000,
             "target_url": "http://rails-vuln-target:3000",
-            "health_check": "/robots",
+            "health_check": "/",
             "startup_time": 15,
         },
         "sqli": {

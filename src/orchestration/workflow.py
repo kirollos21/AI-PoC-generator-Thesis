@@ -312,7 +312,7 @@ class WorkflowStateMachine:
         total_steps = len(state_order)
         completed = len(completed_steps)
 
-        return {
+        result = {
             "workflow_id": self.context.workflow_id,
             "cve_id": self.context.cve_id,
             "current_state": self.context.state.value,
@@ -322,6 +322,9 @@ class WorkflowStateMachine:
             "errors": len(self.context.errors),
             "elapsed_time": (self.context.updated_at - self.context.created_at).total_seconds(),
         }
+        if self.context.metadata:
+            result["metadata"] = self.context.metadata
+        return result
 
     def is_terminal(self) -> bool:
         """Check if workflow is in a terminal state."""

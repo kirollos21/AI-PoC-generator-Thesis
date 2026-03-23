@@ -107,7 +107,9 @@ class AgentRegistry:
     """
 
     REGISTRY_KEY_PREFIX = "agent:registry:"
-    HEARTBEAT_TTL = 30  # Seconds
+    # Keep registry entries alive long enough to survive occasional
+    # event-loop stalls caused by long-running synchronous operations.
+    HEARTBEAT_TTL = 180  # Seconds
     HEARTBEAT_INTERVAL = 10  # Seconds
 
     def __init__(self, redis_client: Optional[RedisClient] = None):

@@ -300,7 +300,8 @@ class BaseAgent(ABC):
                 if success:
                     self.logger.debug("heartbeat_sent", health=health)
                 else:
-                    self.logger.warning("heartbeat_failed")
+                    self.logger.warning("heartbeat_failed", action="attempt_re_register")
+                    await self._re_register_after_heartbeat_failure()
 
                 await asyncio.sleep(self.agent_registry.HEARTBEAT_INTERVAL)
 
@@ -309,6 +310,24 @@ class BaseAgent(ABC):
             except Exception as e:
                 self.logger.error("heartbeat_error", error=str(e))
                 await asyncio.sleep(self.agent_registry.HEARTBEAT_INTERVAL)
+
+    async def _re_register_after_heartbeat_failure(self) -> None:
+        """
+        Re-register this agent when heartbeat fails because the registry entry is missing.
+
+        This can happen if Redis TTL expires during a long event-loop stall.
+        """
+        try:
+            await self.agent_registry.register_agent(
+                agent_id=self.agent_id,
+                agent_type=self.agent_type,
+                capabilities=self.get_capabilities(),
+                metadata=self._get_metadata(),
+            )
+            await self.agent_registry.update_status(self.agent_id, self._status)
+            self.logger.info("agent_re_registered", status=self._status.value)
+        except Exception as e:
+            self.logger.error("agent_re_register_failed", error=str(e))
 
     async def get_health(self) -> dict[str, Any]:
         """

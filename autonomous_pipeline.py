@@ -200,6 +200,13 @@ class AutonomousPipeline:
         self.logger.info("shutting_down_autonomous_pipeline")
 
         try:
+            # Flush any pipeline traces so they are never lost (e.g. on timeout or early exit)
+            from src.utils.pipeline_trace import flush_all
+            trace_paths = flush_all()
+            for p in trace_paths:
+                self.logger.info("pipeline_trace_flushed_on_shutdown", path=str(p))
+                print(f"\nPipeline trace written: {p}")
+
             if self.orchestrator:
                 await self.orchestrator.stop()
 
@@ -598,10 +605,14 @@ Examples:
             print(f"  4. Validation - {'✓' if not args.skip_validation else '⊝ (skipped)'}")
             print(f"  5. Reporting - ✓")
 
-            # Check for report path
+            # Check for report path and pipeline trace
             status = result.get("status", {})
             if status:
                 print(f"\nCheck the 'reports/' directory for the generated security report.")
+                metadata = status.get("metadata", {})
+                trace_path = metadata.get("pipeline_trace_path")
+                if trace_path:
+                    print(f"Pipeline trace (agentic tool calls, refinement loops): {trace_path}")
 
         else:
             print(f"✗ Status: FAILED")
