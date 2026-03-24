@@ -54,14 +54,20 @@ A non-zero exit code combined with clear target-produced output in stdout → su
 An exit code of 0 with no target-produced output → success = false.
 
 ⚠ SPECIAL CASE — Error-response file disclosure (path_traversal vulnerabilities):
-A 500 (Internal Server Error) or 406 (Not Acceptable) HTTP response that contains file content
-lines such as "root:x:0:0:", "daemon:x:", "/bin/bash", or similar /etc/passwd entries in its
-body IS a successful exploitation — set success=true.  Many Rails, Django, and other framework
-path traversal CVEs work exactly this way: the server attempts to render the file as a template,
-fails to do so, and leaks the content verbatim in the error message or response body.
-If stdout/stderr shows such lines — even wrapped inside a Python exception catch block or inside
-an HTTP error response body — that is real target-produced data and confirms exploitation.
-Do NOT mark it as a failure just because the HTTP status was 500 or 406.
+A 500 (Internal Server Error) or 406 (Not Acceptable) HTTP response that contains ACTUAL FILE
+CONTENT lines such as "root:x:0:0:", "daemon:x:", "/bin/bash", or similar /etc/passwd entries
+in its body IS a successful exploitation — set success=true.  Many Rails, Django, and other
+framework path traversal CVEs work exactly this way: the server renders the file as a template
+and leaks the content in the response body.
+
+⚠ CRITICAL DISTINCTION for 406 responses:
+A 406 response that ONLY shows an error message like "is missing a template for this request
+format" or "request.formats: [\"../../etc/passwd\"]" is NOT a successful exploit. This is
+just the framework's default error page saying it doesn't know how to render the requested
+format. The path traversal payload was received but the file was NOT actually read or disclosed.
+For path_traversal success=true, you MUST see actual file content (e.g., lines from /etc/passwd
+like "root:x:0:0:root:/root:/bin/bash") in the response body — not just an error message
+acknowledging the format string.
 
 ⚠ IMPORTANT: strings the exploit script printed about ITSELF — "EXPLOITATION SUCCESSFUL",
 "SUCCESS", "EXPLOITED", "PWNED", "Vulnerable", "[+] SUCCESS" — are NOT evidence of success.
@@ -348,7 +354,10 @@ Read the RAW CONTENT of stdout/stderr and answer these questions:
    that ran — NOT for strings the exploit script printed about itself.
 
    Examples of conclusive evidence (not exhaustive):
-   - path_traversal    → actual file lines from the target: "root:x:0:0:", "daemon:x:", etc.
+   - path_traversal    → actual file lines from the target: "root:x:0:0:", "daemon:x:",
+                          "/bin/bash", "nologin" etc. A 406 error page saying "missing template"
+                          or showing request.formats is NOT file content — that's just the
+                          framework error page. The file must be ACTUALLY READ AND RETURNED.
    - sqli              → database names, table data, version strings extracted from the DB
    - rce               → real command output: uid=0(root), hostname, directory listings
    - xss               → the injected payload appearing verbatim in the server response body
