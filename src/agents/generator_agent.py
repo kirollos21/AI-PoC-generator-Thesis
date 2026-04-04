@@ -584,15 +584,23 @@ class GeneratorAgent(BaseAgent):
             exploit_strategy=analysis.get("exploit_strategy"),
             code_analysis=analysis.get("code_analysis"),
             confidence_score=analysis.get("confidence_score"),
+            recommendations=analysis.get("recommendations", []),
         )
 
         # Build SourceCodeContext if available
+        # Fields come from AnalysisResult (source_code_snippet, vulnerable_file_path,
+        # language, framework, vulnerable_function) or legacy names as fallback.
         source_code_context = None
-        if analysis.get("source_code") or analysis.get("code_snippet"):
+        snippet = (
+            analysis.get("source_code_snippet")
+            or analysis.get("code_snippet")
+            or analysis.get("source_code")
+        )
+        if snippet:
             source_code_context = SourceCodeContext(
                 repository_url=analysis.get("repository_url"),
-                file_path=analysis.get("file_path"),
-                code_snippet=analysis.get("code_snippet") or analysis.get("source_code"),
+                file_path=analysis.get("vulnerable_file_path") or analysis.get("file_path"),
+                code_snippet=snippet,
                 language=analysis.get("language"),
                 framework=analysis.get("framework"),
                 vulnerable_function=analysis.get("vulnerable_function"),
@@ -738,35 +746,41 @@ class GeneratorAgent(BaseAgent):
             parameter = analysis.get("vulnerable_parameter", "id")
             source_code_context = context.source_code
 
+            analysis_context = context.analysis
             if "sqli" in vuln_type or "sql injection" in vuln_type:
                 exploit = create_llm_sqli_exploit(
                     cve_id=cve_id, target_url=target_url, description=description,
                     parameter=parameter, database=analysis.get("database_type", "mysql"),
                     use_llm=True, source_code=source_code_context,
+                    analysis=analysis_context,
                 )
             elif "xss" in vuln_type or "cross-site scripting" in vuln_type:
                 exploit = create_llm_xss_exploit(
                     cve_id=cve_id, target_url=target_url, description=description,
                     parameter=parameter, xss_type=analysis.get("xss_type", "reflected"),
                     use_llm=True, source_code=source_code_context,
+                    analysis=analysis_context,
                 )
             elif "rce" in vuln_type or "remote code execution" in vuln_type or "command injection" in vuln_type:
                 exploit = create_llm_cmdi_exploit(
                     cve_id=cve_id, target_url=target_url, description=description,
                     parameter=parameter, os_type=analysis.get("os_type", "linux"),
                     use_llm=True, source_code=source_code_context,
+                    analysis=analysis_context,
                 )
             elif "directory traversal" in vuln_type or "path traversal" in vuln_type:
                 exploit = create_llm_path_traversal_exploit(
                     cve_id=cve_id, target_url=target_url, description=description,
                     parameter=parameter, os_type=analysis.get("os_type", "linux"),
                     use_llm=True, source_code=source_code_context,
+                    analysis=analysis_context,
                 )
             elif "ssrf" in vuln_type or "server-side request forgery" in vuln_type:
                 exploit = create_llm_ssrf_exploit(
                     cve_id=cve_id, target_url=target_url, description=description,
                     parameter=parameter, ssrf_type=analysis.get("ssrf_type", "basic"),
                     use_llm=True, source_code=source_code_context,
+                    analysis=analysis_context,
                 )
             elif "deserialization" in vuln_type:
                 exploit = create_llm_deserialization_exploit(
@@ -774,6 +788,7 @@ class GeneratorAgent(BaseAgent):
                     parameter=parameter, language=analysis.get("language", "python"),
                     command=analysis.get("command", "id"),
                     use_llm=True, source_code=source_code_context,
+                    analysis=analysis_context,
                 )
             elif "auth" in vuln_type or "bypass" in vuln_type or "authorization" in vuln_type:
                 exploit = create_llm_auth_bypass_exploit(
@@ -781,6 +796,7 @@ class GeneratorAgent(BaseAgent):
                     bypass_type=analysis.get("bypass_type", "sqli"),
                     target_user=analysis.get("target_user", "admin"),
                     use_llm=True, source_code=source_code_context,
+                    analysis=analysis_context,
                 )
             else:
                 self.logger.warning("unknown_vuln_type_using_generic_llm", vuln_type=vuln_type)

@@ -543,9 +543,11 @@ class Orchestrator(BaseAgent):
                 "description": scraping_result.get("description", ""),
                 "vulnerability_type": scraping_result.get("vulnerability_type"),
                 "cvss_score": scraping_result.get("cvss_score", "N/A"),
+                "cvss_vector": scraping_result.get("cvss_vector"),
                 "severity": scraping_result.get("severity", "Unknown"),
                 "cwe_id": scraping_result.get("cwe_id", "Unknown"),
                 "affected_product": scraping_result.get("affected_product"),
+                "affected_vendor": scraping_result.get("affected_vendor"),
                 "affected_versions": scraping_result.get("affected_versions", []),
                 "references": scraping_result.get("references", []),
             }
@@ -593,6 +595,25 @@ class Orchestrator(BaseAgent):
 
             if language:
                 analysis_payload["language"] = language
+
+            # Add patch diffs and reference content (enables VFFinder even without raw source)
+            patch_diffs = scraping_result.get("patch_diffs", [])
+            if patch_diffs:
+                analysis_payload["patch_diffs"] = patch_diffs
+                self.logger.info(
+                    "patch_diffs_available_for_analysis",
+                    cve_id=cve_id,
+                    diff_count=len(patch_diffs),
+                )
+
+            reference_content = scraping_result.get("reference_content", [])
+            if reference_content:
+                analysis_payload["reference_content"] = reference_content
+                self.logger.info(
+                    "reference_content_available_for_analysis",
+                    cve_id=cve_id,
+                    ref_count=len(reference_content),
+                )
 
             # Send analysis request
             request = create_request(

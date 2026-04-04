@@ -256,6 +256,10 @@ class AnalyzerSettings(BaseSettings):
         default=True,
         description="Enable call graph analysis with entity propagation (10.8% accuracy improvement)"
     )
+    enable_taint_analysis: bool = Field(
+        default=True,
+        description="Enable lightweight source-to-sink taint analysis for precise data flow tracking"
+    )
     vffinder_multi_file: bool = Field(
         default=True,
         description="Enable multi-file analysis for complex vulnerabilities"
