@@ -367,7 +367,9 @@ class AnalyzerAgent(BaseAgent):
                     reference_content=reference_content,
                 )
             else:
-                # Fall back to standard LLM analysis
+                # Fall back to standard LLM analysis — pass through all
+                # available data so the LLM can still leverage source code,
+                # patch diffs, and reference content even without VFFinder.
                 if not has_data:
                     self.logger.info(
                         "using_llm_analysis",
@@ -380,7 +382,13 @@ class AnalyzerAgent(BaseAgent):
                         cve_id=cve_id,
                         reason="vffinder_disabled"
                     )
-                analysis = await self._analyze_with_llm(cve_data)
+                analysis = await self._analyze_with_llm(
+                    cve_data,
+                    source_code=source_code,
+                    patch_diffs=patch_diffs,
+                    reference_content=reference_content,
+                    language=language,
+                )
 
             # Guarantee vulnerability_description is always populated — it is
             # consumed in multiple places in generator_agent and agentic_generator.
@@ -638,8 +646,14 @@ class AnalyzerAgent(BaseAgent):
                 error=str(e),
                 fallback="standard_llm_analysis"
             )
-            # Fall back to standard LLM analysis
-            return await self._analyze_with_llm(cve_data)
+            # Fall back to standard LLM analysis — pass through all data
+            return await self._analyze_with_llm(
+                cve_data,
+                source_code=source_code,
+                patch_diffs=patch_diffs,
+                reference_content=reference_content,
+                language=language,
+            )
 
     def _convert_vffinder_to_analysis_result(
         self,
@@ -1069,8 +1083,20 @@ class AnalyzerAgent(BaseAgent):
 
         return result
 
-    async def _analyze_with_llm(self, cve_data: dict) -> AnalysisResult:
-        """Analyze vulnerability using LLM."""
+    async def _analyze_with_llm(
+        self,
+        cve_data: dict,
+        source_code: Optional[str] = None,
+        patch_diffs: Optional[list[dict]] = None,
+        reference_content: Optional[list[dict]] = None,
+        language: Optional[str] = None,
+    ) -> AnalysisResult:
+        """Analyze vulnerability using LLM.
+
+        When source_code, patch_diffs, or reference_content are provided
+        they are included in the prompt so the LLM can produce richer,
+        more targeted analysis — even when VFFinder is unavailable.
+        """
         # Check if LLM client is available
         if not self.llm_client:
             self.logger.warning("llm_client_not_available", message="Using fallback analysis")
@@ -1089,6 +1115,42 @@ class AnalyzerAgent(BaseAgent):
 
         parser = PydanticOutputParser(pydantic_object=AnalysisResult)
 
+        # ── Build supplementary context from available data sources ──
+        extra_context_parts: list[str] = []
+
+        if source_code:
+            lang_label = language or "unknown"
+            extra_context_parts.append(
+                f"\n## Vulnerable Source Code ({lang_label})\n"
+                f"```{lang_label}\n{source_code[:3000]}\n```"
+            )
+
+        if patch_diffs:
+            diff_texts = []
+            for pd in patch_diffs[:3]:
+                diff_text = pd.get("diff", "")
+                if diff_text:
+                    diff_texts.append(diff_text[:1500])
+            if diff_texts:
+                extra_context_parts.append(
+                    "\n## Patch Diffs (showing what was fixed)\n"
+                    + "\n---\n".join(diff_texts)
+                )
+
+        if reference_content:
+            ref_texts = []
+            for rc in reference_content[:3]:
+                text = rc.get("text", rc.get("content", ""))
+                if text:
+                    ref_texts.append(text[:1000])
+            if ref_texts:
+                extra_context_parts.append(
+                    "\n## Reference / Advisory Content\n"
+                    + "\n---\n".join(ref_texts)
+                )
+
+        extra_context = "\n".join(extra_context_parts)
+
         prompt = ChatPromptTemplate.from_messages([
             ("system", """You are a security researcher analyzing vulnerabilities.
 Given CVE data, analyze the vulnerability and provide structured insights.
@@ -1102,6 +1164,7 @@ Vulnerability Type: {vuln_type}
 CVSS Score: {cvss_score}
 Severity: {severity}
 CWE: {cwe_id}
+{extra_context}
 
 Provide a comprehensive analysis including:
 1. Attack vectors and entry points (specific URLs/routes).
@@ -1113,7 +1176,7 @@ Provide a comprehensive analysis including:
 7. entry_points: List specific exploitable URLs or routes (e.g. "/robots.txt", "/api/v1/files").
 8. vulnerability_description: Write a concise description of the vulnerability suitable for exploit code generation, explaining what the bug is, how it is triggered, and what the attacker can achieve.
 9. affected_components: List affected software components, libraries, or modules.
-10. recommendations: List actionable exploitation recommendations (specific techniques, encoding, depth variations, etc.)."""),
+10. recommendations: List actionable exploitation recommendations (specific techniques, encoding, depth variations, etc.). If patch diffs are provided, derive concrete recommendations from what the fix changes."""),
         ])
 
         chain = prompt | self.llm_client | parser
@@ -1127,7 +1190,14 @@ Provide a comprehensive analysis including:
                 "cvss_score": cve_data.get("cvss_score", "unknown"),
                 "severity": cve_data.get("severity", "unknown"),
                 "cwe_id": cve_data.get("cwe_id", "unknown"),
+                "extra_context": extra_context,
             })
+
+            # Populate source_code_snippet if we have source code but the LLM didn't set it
+            if source_code and not result.source_code_snippet:
+                result.source_code_snippet = source_code[:2000]
+            if language and not result.language:
+                result.language = language
 
             # Enrich with fields from cve_data that the LLM won't populate
             result = self._enrich_analysis_from_cve_data(result, cve_data)
@@ -1135,7 +1205,9 @@ Provide a comprehensive analysis including:
 
         except Exception as e:
             self.logger.error("llm_analysis_failed", error=str(e))
-            # Return fallback analysis with cve_data enrichment
+            # Return fallback analysis with cve_data enrichment — preserve
+            # source_code_snippet and language so downstream generators
+            # still receive whatever data we have.
             fallback = AnalysisResult(
                 vulnerability_type=cve_data.get("vulnerability_type", "unknown"),
                 severity_assessment=cve_data.get("severity", "unknown"),
@@ -1144,6 +1216,8 @@ Provide a comprehensive analysis including:
                 input_validation_gaps=[],
                 exploit_strategy="Requires manual analysis",
                 confidence_score=0.3,
+                source_code_snippet=source_code[:2000] if source_code else None,
+                language=language,
             )
             return self._enrich_analysis_from_cve_data(fallback, cve_data)
 
