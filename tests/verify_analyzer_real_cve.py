@@ -492,7 +492,7 @@ async def test_analyzer_agent():
 # TEST 4 — Does the generator produce a correct exploit from this analysis?
 # ═════════════════════════════════════════════════════════════════════════
 
-async def test_generator_uses_analysis(analysis: dict):
+async def _test_generator_uses_analysis(analysis: dict):
     section("TEST 4: Generator — does the analysis help produce a correct exploit?")
 
     if not analysis:
@@ -638,7 +638,7 @@ async def test_generator_uses_analysis(analysis: dict):
 # TEST 5 — Agentic generator system prompt quality
 # ═════════════════════════════════════════════════════════════════════════
 
-def test_agentic_prompt_quality(analysis: dict):
+def _test_agentic_prompt_quality(analysis: dict):
     section("TEST 5: Agentic Generator — does the analysis produce a good system prompt?")
 
     if not analysis:
@@ -733,13 +733,13 @@ async def main():
 
     # TEST 4 — Generator uses analysis
     try:
-        await test_generator_uses_analysis(analysis)
+        await _test_generator_uses_analysis(analysis)
     except Exception:
         fail("TEST4_CRASHED", traceback.format_exc()[-300:])
 
     # TEST 5 — Agentic prompt quality
     try:
-        test_agentic_prompt_quality(analysis)
+        _test_agentic_prompt_quality(analysis)
     except Exception:
         fail("TEST5_CRASHED", traceback.format_exc()[-300:])
 

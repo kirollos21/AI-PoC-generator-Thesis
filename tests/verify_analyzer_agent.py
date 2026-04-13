@@ -364,7 +364,7 @@ def test_taint_analyzer_standalone():
 def test_static_helpers():
     section("TEST 2: Static Helper Methods — no LLM required")
 
-    from src.agents.analyzer_agent import AnalyzerAgent
+    from src.agents.analyzer_agent import AnalyzerAgent, EvidenceBundle
 
     # 2a. _extract_source_from_diffs
     print("\n  [2a] _extract_source_from_diffs")
@@ -391,9 +391,14 @@ def test_static_helpers():
     print("\n  [2b] _infer_type_specific_config — SQL + PostgreSQL hint")
     cfg = AnalyzerAgent._infer_type_specific_config(
         "sql_injection",
-        {**CVE_SQLI, "description": "SQLi in PostgreSQL-backed app via username param"},
-        attack_vector="user-controlled parameter in SQL query",
-        root_cause="lack of parameterised queries",
+        EvidenceBundle(
+            cve_description="SQLi in PostgreSQL-backed app via username param",
+            affected_product=CVE_SQLI.get("affected_product", ""),
+            cve_entities={
+                "attack_vector": "user-controlled parameter in SQL query",
+                "root_cause": "lack of parameterised queries",
+            },
+        ),
     )
     if cfg and cfg.get("database_type") == "postgresql":
         ok("2b.postgres_detected")
@@ -405,9 +410,14 @@ def test_static_helpers():
     # 2c. _infer_type_specific_config — XSS stored
     cfg_xss = AnalyzerAgent._infer_type_specific_config(
         "xss",
-        {"description": "stored persistent XSS in comment field", "affected_product": "BlogApp"},
-        attack_vector="HTML injection via comment input",
-        root_cause="no output encoding",
+        EvidenceBundle(
+            cve_description="stored persistent XSS in comment field",
+            affected_product="BlogApp",
+            cve_entities={
+                "attack_vector": "HTML injection via comment input",
+                "root_cause": "no output encoding",
+            },
+        ),
     )
     if cfg_xss and cfg_xss.get("xss_type") == "stored":
         ok("2c.stored_xss_detected")
@@ -417,9 +427,14 @@ def test_static_helpers():
     # 2d. _infer_type_specific_config — command injection Linux
     cfg_cmd = AnalyzerAgent._infer_type_specific_config(
         "command_injection",
-        {"description": "RCE via shell injection in linux process", "affected_product": "LinuxApp"},
-        attack_vector="shell metacharacters",
-        root_cause="unsanitised input to os.system",
+        EvidenceBundle(
+            cve_description="RCE via shell injection in linux process",
+            affected_product="LinuxApp",
+            cve_entities={
+                "attack_vector": "shell metacharacters",
+                "root_cause": "unsanitised input to os.system",
+            },
+        ),
     )
     if cfg_cmd and cfg_cmd.get("os_type") == "linux":
         ok("2d.linux_os_detected")
@@ -429,9 +444,14 @@ def test_static_helpers():
     # 2e. _infer_type_specific_config — SSRF blind
     cfg_ssrf = AnalyzerAgent._infer_type_specific_config(
         "ssrf",
-        {"description": "blind SSRF via URL parameter", "affected_product": "WebApp"},
-        attack_vector="blind SSRF via url parameter",
-        root_cause="no allowlist validation",
+        EvidenceBundle(
+            cve_description="blind SSRF via URL parameter",
+            affected_product="WebApp",
+            cve_entities={
+                "attack_vector": "blind SSRF via url parameter",
+                "root_cause": "no allowlist validation",
+            },
+        ),
     )
     if cfg_ssrf and cfg_ssrf.get("ssrf_type") == "blind":
         ok("2e.blind_ssrf_detected")

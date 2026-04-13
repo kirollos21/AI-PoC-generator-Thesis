@@ -294,7 +294,7 @@ async def run_analysis(agent, payload: dict) -> dict:
 # Generator test — does the analysis lead to a correct exploit?
 # ═════════════════════════════════════════════════════════════════════════
 
-def test_generator_from_analysis(prefix: str, analysis: dict) -> dict:
+def _test_generator_from_analysis(prefix: str, analysis: dict) -> dict:
     """Run the specialized path_traversal generator and check the output."""
     checks = {}
 
@@ -416,7 +416,7 @@ async def main():
     })
     if a:
         a_checks = check_insight("A", a)
-        a_gen = test_generator_from_analysis("A", a)
+        a_gen = _test_generator_from_analysis("A", a)
         all_scenario_checks["A"] = {**a_checks, **a_gen}
     else:
         fail("A.analysis_returned")
@@ -432,7 +432,7 @@ async def main():
     })
     if b:
         b_checks = check_insight("B", b)
-        b_gen = test_generator_from_analysis("B", b)
+        b_gen = _test_generator_from_analysis("B", b)
         all_scenario_checks["B"] = {**b_checks, **b_gen}
     else:
         fail("B.analysis_returned")
@@ -449,7 +449,7 @@ async def main():
     })
     if c:
         c_checks = check_insight("C", c)
-        c_gen = test_generator_from_analysis("C", c)
+        c_gen = _test_generator_from_analysis("C", c)
         all_scenario_checks["C"] = {**c_checks, **c_gen}
     else:
         fail("C.analysis_returned")
@@ -464,7 +464,7 @@ async def main():
     })
     if d:
         d_checks = check_insight("D", d)
-        d_gen = test_generator_from_analysis("D", d)
+        d_gen = _test_generator_from_analysis("D", d)
         all_scenario_checks["D"] = {**d_checks, **d_gen}
     else:
         fail("D.analysis_returned")
