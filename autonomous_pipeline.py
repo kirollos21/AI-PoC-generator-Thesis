@@ -49,7 +49,6 @@ class AutonomousPipeline:
 
     def __init__(
         self,
-        enable_vffinder: bool = True,
         enable_feedback_loop: bool = True,
         llm_provider: str = "anthropic",
         skip_validation: bool = False,
@@ -60,14 +59,12 @@ class AutonomousPipeline:
         Initialize autonomous pipeline.
 
         Args:
-            enable_vffinder: Use VFFinder for advanced analysis
             enable_feedback_loop: Use iterative feedback loop for exploit refinement
             llm_provider: LLM provider ("anthropic" or "openai")
             skip_validation: Skip validation phase (useful for testing)
             target_url: Default target URL for exploits
             github_token: GitHub API token for scraping GitHub advisories
         """
-        self.enable_vffinder = enable_vffinder
         self.enable_feedback_loop = enable_feedback_loop
         self.llm_provider = llm_provider
         self.skip_validation = skip_validation
@@ -93,7 +90,6 @@ class AutonomousPipeline:
         """Initialize all pipeline components."""
         self.logger.info(
             "initializing_autonomous_pipeline",
-            vffinder=self.enable_vffinder,
             feedback_loop=self.enable_feedback_loop,
             llm_provider=self.llm_provider,
         )
@@ -152,7 +148,6 @@ class AutonomousPipeline:
                 agent_id="orchestrator-autonomous",
                 redis_client=self.redis_client,
                 agent_registry=self.agent_registry,
-                enable_vffinder=self.enable_vffinder,
                 enable_feedback_loop=self.enable_feedback_loop,
                 llm_provider=self.llm_provider,
             )
@@ -484,9 +479,6 @@ Examples:
   # Skip validation phase
   python autonomous_pipeline.py CVE-2024-12345 --skip-validation
 
-  # Disable VFFinder
-  python autonomous_pipeline.py CVE-2024-12345 --no-vffinder
-
   # Use OpenAI instead of Anthropic
   python autonomous_pipeline.py CVE-2024-12345 --llm-provider openai
 
@@ -520,11 +512,6 @@ Examples:
         help="LLM provider to use (default: anthropic)",
     )
 
-    parser.add_argument(
-        "--no-vffinder",
-        action="store_true",
-        help="Disable VFFinder advanced analysis",
-    )
 
     parser.add_argument(
         "--no-feedback-loop",
@@ -562,7 +549,6 @@ Examples:
 
     # Create pipeline
     pipeline = AutonomousPipeline(
-        enable_vffinder=not args.no_vffinder,
         enable_feedback_loop=not args.no_feedback_loop,
         llm_provider=args.llm_provider,
         skip_validation=args.skip_validation,
@@ -578,7 +564,6 @@ Examples:
         print(f"CVE ID: {args.cve_id}")
         print(f"Target: {args.target}")
         print(f"LLM Provider: {args.llm_provider}")
-        print(f"VFFinder: {'Enabled' if not args.no_vffinder else 'Disabled'}")
         print(f"Feedback Loop: {'Enabled' if not args.no_feedback_loop else 'Disabled'}")
         print(f"Validation: {'Enabled' if not args.skip_validation else 'Skipped'}")
         print(f"{'='*60}\n")

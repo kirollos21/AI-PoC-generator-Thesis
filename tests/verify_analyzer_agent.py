@@ -442,142 +442,6 @@ def test_static_helpers():
 # ═══════════════════════════════════════════════════════════════════════════
 # TEST 3 — VFFinder Analyzer (LLM required)
 # ═══════════════════════════════════════════════════════════════════════════
-
-def test_vffinder_analyzer():
-    section("TEST 3: VFFinder Analyzer — LLM-backed (Anthropic)")
-
-    from src.agents.specialized_exploits.vffinder_analyzer import VFFinderAnalyzer
-
-    vf = VFFinderAnalyzer(
-        llm_provider="anthropic",
-        use_few_shot=True,
-        use_call_graph=True,
-        use_taint_analysis=True,
-    )
-
-    if not vf.client:
-        fail("3.init", "LLM client not initialised — check ANTHROPIC_API_KEY")
-        return
-    ok("3.init", f"provider={vf.llm_provider}, model={vf.model}")
-
-    # 3a. Single-file path traversal analysis
-    print("\n  [3a] Single-file analysis — path traversal + source code")
-    result = vf.analyze(
-        cve_id=CVE_PATH_TRAVERSAL["cve_id"],
-        description=CVE_PATH_TRAVERSAL["description"],
-        source_code=FLASK_PATH_TRAVERSAL_CODE,
-        language="python",
-        vulnerability_type="path_traversal",
-    )
-
-    # Required top-level fields
-    req_fields = ["vulnerability_type", "attack_vector", "root_cause", "impact",
-                  "exploit_strategy", "confidence_score"]
-    missing = [f for f in req_fields if not result.get(f)]
-    if not missing:
-        ok("3a.required_fields_present")
-    else:
-        fail("3a.required_fields_present", f"missing: {missing}")
-
-    if result.get("confidence_score", 0) >= 0.3:
-        ok("3a.confidence_reasonable", f"{result['confidence_score']:.2f}")
-    else:
-        fail("3a.confidence_reasonable", f"{result.get('confidence_score')}")
-
-    if result.get("matched_functions"):
-        ok("3a.functions_matched", str(result["matched_functions"][:3]))
-    else:
-        fail("3a.functions_matched", "no functions matched despite source code provided")
-
-    if result.get("taint_flows") or result.get("taint_flow_summary"):
-        ok("3a.taint_data_present",
-           f"{len(result.get('taint_flows', []))} flows, summary={'yes' if result.get('taint_flow_summary') else 'no'}")
-    else:
-        fail("3a.taint_data_present", "no taint flows or summary even though Python source provided")
-
-    print(f"\n    attack_vector:  {result.get('attack_vector', '')[:120]}")
-    print(f"    root_cause:     {result.get('root_cause', '')[:120]}")
-    print(f"    impact:         {result.get('impact', '')[:120]}")
-    print(f"    matched_funcs:  {result.get('matched_functions', [])[:5]}")
-    print(f"    confidence:     {result.get('confidence_score', 0):.2f}")
-    print(f"    framework:      {result.get('framework', 'N/A')}")
-
-    # 3b. Framework detection
-    if result.get("framework") in ("Flask", "flask", "werkzeug", None):
-        ok("3b.framework_detected", f"'{result.get('framework')}'")
-    else:
-        fail("3b.framework_detected", f"unexpected: '{result.get('framework')}'")
-
-    # 3c. With patch diffs
-    print("\n  [3c] Analysis with patch diffs (highest-signal path)")
-    result_with_patch = vf.analyze(
-        cve_id=CVE_PATH_TRAVERSAL["cve_id"],
-        description=CVE_PATH_TRAVERSAL["description"],
-        source_code=FLASK_PATH_TRAVERSAL_CODE,
-        language="python",
-        vulnerability_type="path_traversal",
-        patch_diffs=PATCH_DIFF,
-        reference_content=REFERENCE_CONTENT,
-    )
-    if result_with_patch.get("patch_analysis"):
-        pa = result_with_patch["patch_analysis"]
-        ok("3c.patch_analysis_present",
-           f"vuln_funcs={pa.get('vulnerable_functions', [])[:3]}")
-    else:
-        fail("3c.patch_analysis_present", "patch_analysis is None/empty")
-
-    if result_with_patch.get("reference_analysis"):
-        ra = result_with_patch["reference_analysis"]
-        ok("3c.reference_analysis_present",
-           f"endpoints={ra.get('attack_endpoints', [])[:3]}")
-    else:
-        fail("3c.reference_analysis_present", "reference_analysis is None/empty")
-
-    # Confidence should be >= single-file analysis (more data → higher confidence)
-    c_single = result.get("confidence_score", 0)
-    c_patched = result_with_patch.get("confidence_score", 0)
-    if c_patched >= c_single - 0.05:   # allow tiny rounding slack
-        ok("3c.confidence_doesnt_drop_with_patch", f"{c_single:.2f} → {c_patched:.2f}")
-    else:
-        fail("3c.confidence_doesnt_drop_with_patch", f"{c_single:.2f} → {c_patched:.2f}")
-
-    # 3d. Multi-file analysis
-    print("\n  [3d] Multi-file analysis")
-    result_multi = vf.analyze_multi_file(
-        cve_id=CVE_PATH_TRAVERSAL["cve_id"],
-        description=CVE_PATH_TRAVERSAL["description"],
-        file_contents=MULTI_FILE_CONTENTS,
-        language="python",
-        vulnerability_type="path_traversal",
-    )
-    if result_multi.get("multi_file_analysis"):
-        ok("3d.multi_file_flag_set")
-    else:
-        fail("3d.multi_file_flag_set")
-    n_files = result_multi.get("num_files_analyzed", 0)
-    if n_files == len(MULTI_FILE_CONTENTS):
-        ok("3d.all_files_analyzed", f"{n_files} files")
-    else:
-        fail("3d.all_files_analyzed", f"expected {len(MULTI_FILE_CONTENTS)}, got {n_files}")
-
-    # 3e. SQLi analysis (different vuln type)
-    print("\n  [3e] SQLi analysis — verify type-specific behaviour")
-    sqli_result = vf.analyze(
-        cve_id=CVE_SQLI["cve_id"],
-        description=CVE_SQLI["description"],
-        source_code=FLASK_SQLI_CODE,
-        language="python",
-        vulnerability_type="sql_injection",
-    )
-    if sqli_result.get("vulnerability_type", "").lower().replace("-", "_") in (
-        "sql_injection", "sqli"
-    ):
-        ok("3e.sqli_type_identified")
-    else:
-        fail("3e.sqli_type_identified", f"got: {sqli_result.get('vulnerability_type')}")
-
-
-# ═══════════════════════════════════════════════════════════════════════════
 # Helpers
 # ═══════════════════════════════════════════════════════════════════════════
 
@@ -585,39 +449,18 @@ async def _build_agent(agent_id: str):
     """
     Initialise an AnalyzerAgent without registering with Redis.
 
-    Replicates what AnalyzerAgent.start() does for LLM + VFFinder init,
-    but skips super().start() (which needs Redis/message-broker).
+    Initializes the LLM client but skips super().start() (which needs Redis/message-broker).
     """
     from src.agents.analyzer_agent import AnalyzerAgent
 
     agent = AnalyzerAgent(agent_id=agent_id)
 
-    # ── Replicate AnalyzerAgent.start() LLM init ──────────────────────────
+    # ── Initialize LLM client (evidence pipeline) ──────────────────────────
     try:
-        from langchain_anthropic import ChatAnthropic
-        agent.llm_client = ChatAnthropic(
-            model=agent.settings.llm.anthropic_model,
-            temperature=0.3,
-            max_tokens=4096,
-            api_key=agent.settings.llm.anthropic_api_key,
-        )
-        agent.logger.info("llm_client_initialized", provider="anthropic")
+        agent.llm.initialize()
+        agent.logger.info("llm_initialized_for_test", available=agent.llm.available)
     except Exception as e:
         agent.logger.warning("llm_init_skipped", error=str(e))
-        agent.llm_client = None
-
-    # ── Replicate VFFinder init ───────────────────────────────────────────
-    if agent.settings.analyzer.enable_vffinder:
-        try:
-            from src.agents.specialized_exploits import VFFinderAnalyzer
-            agent.vffinder = VFFinderAnalyzer(
-                llm_provider=agent.settings.llm.primary_provider,
-                use_taint_analysis=agent.settings.analyzer.enable_taint_analysis,
-            )
-            agent.logger.info("vffinder_initialized_for_test")
-        except Exception as e:
-            agent.logger.error("vffinder_init_failed", error=str(e))
-            agent.vffinder = None
 
     return agent
 
@@ -879,11 +722,6 @@ async def main():
         fail("TEST2_CRASHED", traceback.format_exc()[-400:])
 
     # --- LLM-backed tests ---
-    try:
-        test_vffinder_analyzer()
-    except Exception:
-        fail("TEST3_CRASHED", traceback.format_exc()[-400:])
-
     try:
         await test_analyzer_agent_full()
     except Exception:

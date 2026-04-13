@@ -226,7 +226,7 @@ class DemoPipeline:
         self.generation_method = None  # 'llm', 'template', or 'feedback_loop'
         self.llm_model = None
         self.source_code_context = None  # Fetched from GitHub
-        self.analysis_context = None  # From DemoAnalyzer or VFFinderAnalyzer (LLM-based)
+        self.analysis_context = None  # From DemoAnalyzer (LLM-based)
         self.feedback_loop_result = None  # Results from feedback loop iterations
 
     def _create_mock_cve(self, cve_id: str) -> dict:
@@ -399,7 +399,7 @@ class DemoPipeline:
 
     def step_4_llm_analysis(self):
         """Step 4: LLM-based vulnerability analysis (AnalyzerAgent - delegated by orchestrator)."""
-        analyzer_name = "VFFinderAnalyzer" if self.use_vffinder else "DemoAnalyzer"
+        analyzer_name = "AnalyzerAgent"
         print(Colors.step(4, self.TOTAL_STEPS, f"LLM ANALYSIS - Deep Vulnerability Analysis ({analyzer_name})"))
         print()
 
@@ -407,13 +407,8 @@ class DemoPipeline:
 
         try:
             from src.agents.specialized_exploits import AnalysisContext
-
-            if self.use_vffinder:
-                from src.agents.specialized_exploits import VFFinderAnalyzer
-                analyzer = VFFinderAnalyzer(llm_provider="anthropic")
-            else:
-                from src.agents.specialized_exploits.demo_analyzer import DemoAnalyzer
-                analyzer = DemoAnalyzer(llm_provider="anthropic")
+            from src.agents.specialized_exploits.demo_analyzer import DemoAnalyzer
+            analyzer = DemoAnalyzer(llm_provider="anthropic")
 
             if not analyzer.client:
                 print(f"  {Colors.warning('LLM not configured - skipping deep analysis')}")

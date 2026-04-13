@@ -61,7 +61,6 @@ class Orchestrator(BaseAgent):
         agent_id: str = "orchestrator",
         redis_client: Optional[RedisClient] = None,
         agent_registry: Optional[Any] = None,
-        enable_vffinder: bool = True,
         enable_feedback_loop: bool = True,
         llm_provider: str = "anthropic",
     ):
@@ -81,8 +80,7 @@ class Orchestrator(BaseAgent):
             agent_id=self.agent_id,
         )
 
-        # Store configuration flags (kept for compatibility)
-        self.enable_vffinder = enable_vffinder
+        # Store configuration flags
         self.enable_feedback_loop = enable_feedback_loop
         self.llm_provider = llm_provider
 
@@ -92,8 +90,7 @@ class Orchestrator(BaseAgent):
             self.target_manager = TargetManager()
             self.logger.info("target_manager_initialized")
 
-        # Note: Analysis and generation are now delegated to AnalyzerAgent and GeneratorAgent
-        # These flags are kept for backward compatibility but no longer used internally
+        # Note: Analysis and generation are delegated to AnalyzerAgent and GeneratorAgent
 
     def get_capabilities(self) -> list[AgentCapability]:
         """Return orchestrator capabilities."""
@@ -1302,6 +1299,7 @@ class Orchestrator(BaseAgent):
             )
 
             # Build comprehensive workflow data for report
+            metadata = state_machine.context.metadata
             workflow_data = {
                 "workflow_id": workflow_id,
                 "cve_id": cve_id,
@@ -1321,16 +1319,22 @@ class Orchestrator(BaseAgent):
                     "references": scraping_result.get("references", []),
                     "vulnerability_type": analysis_result.get("vulnerability_type", "Unknown"),
                 },
-                "analysis": {
-                    "vulnerability_type": analysis_result.get("vulnerability_type", "Unknown"),
-                    "confidence_score": analysis_result.get("confidence_score", 0.0),
-                    "attack_vectors": analysis_result.get("attack_vectors", []),
-                    "exploitable_functions": analysis_result.get("exploitable_functions", []),
-                    "exploit_strategy": analysis_result.get("exploit_strategy", ""),
-                },
+                "analysis": analysis_result,
                 "exploit": generation_result.get("exploit", {}),
+                "generation_result": generation_result,
                 "validation_result": validation_result,
-                "execution_time": state_machine.context.metadata.get("execution_time", "N/A"),
+                "execution_time": metadata.get("execution_time", "N/A"),
+                # Agentic workflow context
+                "session_summary": generation_result.get("session_summary")
+                    or metadata.get("last_session_summary"),
+                "refinement_history": metadata.get("refinement_history", []),
+                "refinement_iteration": metadata.get("refinement_iteration", 0),
+                "dimensional_scores": metadata.get("dimensional_scores", []),
+                "improvement_scores": metadata.get("improvement_scores", []),
+                "target_url": metadata.get("target_url", ""),
+                "created_at": state_machine.context.created_at.isoformat(),
+                "errors": state_machine.context.errors,
+                "retry_counts": state_machine.context.retry_counts,
             }
 
             # Find reporting agents

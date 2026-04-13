@@ -243,34 +243,22 @@ class AnalyzerSettings(BaseSettings):
         extra="ignore",
     )
 
-    # VFFinder integration (ASE'24 research paper approach)
-    enable_vffinder: bool = Field(
+    # Evidence-based analysis pipeline
+    use_few_shot_examples: bool = Field(
         default=True,
-        description="Enable VFFinder for advanced vulnerability analysis (25% accuracy improvement)"
-    )
-    vffinder_use_examples: bool = Field(
-        default=True,
-        description="Use few-shot learning with CVE examples (14.2% accuracy improvement)"
-    )
-    vffinder_use_callgraph: bool = Field(
-        default=True,
-        description="Enable call graph analysis with entity propagation (10.8% accuracy improvement)"
+        description="Use few-shot learning with CVE examples for entity extraction"
     )
     enable_taint_analysis: bool = Field(
         default=True,
-        description="Enable lightweight source-to-sink taint analysis for precise data flow tracking"
+        description="Enable AST-based source-to-sink taint analysis for data flow tracking"
     )
-    vffinder_multi_file: bool = Field(
-        default=True,
-        description="Enable multi-file analysis for complex vulnerabilities"
-    )
-    vffinder_max_description_chars: int = Field(
+    max_description_chars: int = Field(
         default=3000,
-        description="Maximum CVE description length for VFFinder"
+        description="Maximum CVE description length for analysis"
     )
-    vffinder_max_source_code_chars: int = Field(
+    max_source_code_chars: int = Field(
         default=8000,
-        description="Maximum source code length for VFFinder"
+        description="Maximum source code length for analysis"
     )
 
     # General analyzer settings

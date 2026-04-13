@@ -271,23 +271,9 @@ async def _build_agent():
     from src.agents.analyzer_agent import AnalyzerAgent
     agent = AnalyzerAgent(agent_id="test-independence")
     try:
-        from langchain_anthropic import ChatAnthropic
-        agent.llm_client = ChatAnthropic(
-            model=agent.settings.llm.anthropic_model,
-            temperature=0.3, max_tokens=4096,
-            api_key=agent.settings.llm.anthropic_api_key,
-        )
+        agent.llm.initialize()
     except Exception:
-        agent.llm_client = None
-    if agent.settings.analyzer.enable_vffinder:
-        try:
-            from src.agents.specialized_exploits import VFFinderAnalyzer
-            agent.vffinder = VFFinderAnalyzer(
-                llm_provider=agent.settings.llm.primary_provider,
-                use_taint_analysis=agent.settings.analyzer.enable_taint_analysis,
-            )
-        except Exception:
-            agent.vffinder = None
+        pass
     return agent
 
 

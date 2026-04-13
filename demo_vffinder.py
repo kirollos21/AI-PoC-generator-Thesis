@@ -92,8 +92,10 @@ arbitrary code loaded from LDAP servers when message lookup substitution is enab
 
 
 def demo_vffinder_analysis(cve_id: str, include_source: bool = True):
-    """Demonstrate VFFinder analysis."""
-    from src.agents.specialized_exploits import VFFinderAnalyzer
+    """Demonstrate VFFinder analysis (deprecated — use autonomous_pipeline.py instead)."""
+    print(f"{Colors.RED}VFFinderAnalyzer has been removed. Use autonomous_pipeline.py for analysis.{Colors.END}")
+    return
+    # Dead code below kept for reference
     from src.agents.specialized_exploits.source_code_fetcher import SourceCodeFetcher
 
     # Get CVE data

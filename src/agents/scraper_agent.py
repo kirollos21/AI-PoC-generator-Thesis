@@ -245,14 +245,22 @@ class ScraperAgent(BaseAgent):
                     self.vuln_repo = VulnerabilityRepository(session)
                     self.audit_repo = AuditLogRepository(session)
 
+                    # reference_content, patch_diffs, and source_files are not
+                    # DB columns — strip them before insert/update, keep them for
+                    # the response payload that goes to the analyzer.
+                    _non_db_fields = ("reference_content", "patch_diffs",
+                                      "source_files", "source_code")
+                    db_data = {k: v for k, v in vulnerability_data.items()
+                               if k not in _non_db_fields}
+
                     # Check if already exists
                     existing = await self.vuln_repo.get_by_cve_id(cve_id)
                     if existing:
                         # Update
-                        vuln = await self.vuln_repo.update(cve_id, vulnerability_data)
+                        vuln = await self.vuln_repo.update(cve_id, db_data)
                     else:
                         # Create
-                        vuln = await self.vuln_repo.create(vulnerability_data)
+                        vuln = await self.vuln_repo.create(db_data)
 
                     await session.commit()
 

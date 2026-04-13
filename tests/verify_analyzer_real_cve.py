@@ -317,23 +317,9 @@ async def _build_agent(agent_id: str):
     from src.agents.analyzer_agent import AnalyzerAgent
     agent = AnalyzerAgent(agent_id=agent_id)
     try:
-        from langchain_anthropic import ChatAnthropic
-        agent.llm_client = ChatAnthropic(
-            model=agent.settings.llm.anthropic_model,
-            temperature=0.3, max_tokens=4096,
-            api_key=agent.settings.llm.anthropic_api_key,
-        )
-    except Exception as e:
-        agent.llm_client = None
-    if agent.settings.analyzer.enable_vffinder:
-        try:
-            from src.agents.specialized_exploits import VFFinderAnalyzer
-            agent.vffinder = VFFinderAnalyzer(
-                llm_provider=agent.settings.llm.primary_provider,
-                use_taint_analysis=agent.settings.analyzer.enable_taint_analysis,
-            )
-        except Exception as e:
-            agent.vffinder = None
+        agent.llm.initialize()
+    except Exception:
+        pass
     return agent
 
 
@@ -391,134 +377,6 @@ def test_taint_analysis_ruby():
 
 # ═════════════════════════════════════════════════════════════════════════
 # TEST 2 — VFFinder CVE Entity Extraction (LLM)
-# ═════════════════════════════════════════════════════════════════════════
-
-def test_vffinder_analysis():
-    section("TEST 2: VFFinder Analysis on Real CVE-2019-5418 Data")
-
-    from src.agents.specialized_exploits.vffinder_analyzer import VFFinderAnalyzer
-    vf = VFFinderAnalyzer(
-        llm_provider="anthropic",
-        use_few_shot=True, use_call_graph=True, use_taint_analysis=True,
-    )
-    if not vf.client:
-        fail("2.init", "LLM client not initialised")
-        return {}
-    ok("2.init")
-
-    # ── 2a. Full analysis: source + patch + references ────────────────
-    print("\n  [2a] Full VFFinder analysis with source + patch + reference")
-    result = vf.analyze(
-        cve_id="CVE-2019-5418",
-        description=CVE_DATA["description"],
-        source_code=MIME_NEGOTIATION_RB,
-        language="ruby",
-        vulnerability_type="path_traversal",
-        patch_diffs=PATCH_DIFF,
-        reference_content=REFERENCE_CONTENT,
-    )
-
-    # ── CVE entity extraction quality ────────────────────────────────
-    av = result.get("attack_vector", "")
-    rc = result.get("root_cause", "")
-    impact = result.get("impact", "")
-
-    print(f"\n    attack_vector:  {av[:150]}")
-    print(f"    root_cause:     {rc[:150]}")
-    print(f"    impact:         {impact[:150]}")
-
-    # The attack vector MUST mention the Accept header
-    av_lower = av.lower()
-    if "accept" in av_lower and "header" in av_lower:
-        ok("2a.attack_vector_mentions_accept_header")
-    else:
-        fail("2a.attack_vector_mentions_accept_header", f"got: {av[:100]}")
-
-    # Root cause should mention something about missing validation/filtering on the header
-    if any(kw in rc.lower() for kw in ["validat", "filter", "sanitiz", "unregist", "check", "format"]):
-        ok("2a.root_cause_identifies_missing_validation")
-    else:
-        fail("2a.root_cause_identifies_missing_validation", f"got: {rc[:100]}")
-
-    # Impact should mention file disclosure / arbitrary file read
-    if any(kw in impact.lower() for kw in ["file", "disclos", "read", "expos", "content"]):
-        ok("2a.impact_mentions_file_disclosure")
-    else:
-        fail("2a.impact_mentions_file_disclosure", f"got: {impact[:100]}")
-
-    # ── Patch analysis quality ───────────────────────────────────────
-    pa = result.get("patch_analysis") or {}
-    print(f"\n    patch_analysis present: {bool(pa)}")
-    if pa:
-        ok("2b.patch_analysis_present")
-        vuln_code = pa.get("vulnerable_code", "")
-        fix_code = pa.get("fix_code", "")
-        mechanism = pa.get("vulnerability_mechanism", "")
-        triggering = pa.get("triggering_input", "")
-        vuln_param = pa.get("vulnerable_parameter", {})
-
-        print(f"    vulnerability_mechanism: {str(mechanism)[:120]}")
-        print(f"    triggering_input:        {str(triggering)[:120]}")
-        print(f"    vulnerable_parameter:    {vuln_param}")
-        print(f"    vulnerable_functions:    {pa.get('vulnerable_functions', [])}")
-
-        # Mechanism should explain the format filtering gap
-        if mechanism:
-            ok("2b.mechanism_extracted", str(mechanism)[:80])
-        else:
-            fail("2b.mechanism_extracted")
-
-        # Triggering input should mention Accept header or template path
-        if triggering and any(kw in str(triggering).lower() for kw in ["accept", "header", "{{", "template", "file"]):
-            ok("2b.triggering_input_correct", str(triggering)[:80])
-        else:
-            fail("2b.triggering_input_correct", f"got: {triggering}")
-
-        # Vulnerable parameter should identify Accept header
-        vp = vuln_param if isinstance(vuln_param, dict) else {}
-        vp_name = vp.get("name", str(vuln_param))
-        if any(kw in str(vp_name).lower() for kw in ["accept", "http_accept"]):
-            ok("2b.vuln_param_is_accept_header")
-        else:
-            fail("2b.vuln_param_is_accept_header", f"got: {vp_name}")
-    else:
-        fail("2b.patch_analysis_present", "patch_analysis is empty/None")
-        fail("2b.mechanism_extracted")
-        fail("2b.triggering_input_correct")
-        fail("2b.vuln_param_is_accept_header")
-
-    # ── Reference analysis quality ───────────────────────────────────
-    ra = result.get("reference_analysis") or {}
-    if ra:
-        ok("2c.reference_analysis_present")
-        payloads = ra.get("poc_payloads", [])
-        endpoints = ra.get("attack_endpoints", [])
-        steps = ra.get("attack_steps", [])
-        params = ra.get("vulnerable_parameters", [])
-        print(f"    poc_payloads:  {payloads[:3]}")
-        print(f"    endpoints:     {endpoints[:3]}")
-        print(f"    attack_steps:  {len(steps)} steps")
-        print(f"    vuln_params:   {params[:3]}")
-
-        # PoC payloads should contain the {{}} trick
-        if payloads and any("{{" in str(p) or "passwd" in str(p).lower() for p in payloads):
-            ok("2c.poc_payload_has_curly_braces_trick")
-        else:
-            fail("2c.poc_payload_has_curly_braces_trick", f"payloads: {payloads[:2]}")
-
-        # Attack steps should be non-empty
-        if len(steps) >= 2:
-            ok("2c.attack_steps_extracted", f"{len(steps)} steps")
-        else:
-            fail("2c.attack_steps_extracted", f"only {len(steps)} step(s)")
-    else:
-        fail("2c.reference_analysis_present")
-        fail("2c.poc_payload_has_curly_braces_trick")
-        fail("2c.attack_steps_extracted")
-
-    return result
-
-
 # ═════════════════════════════════════════════════════════════════════════
 # TEST 3 — Full AnalyzerAgent message handler
 # ═════════════════════════════════════════════════════════════════════════
@@ -866,14 +724,7 @@ async def main():
     except Exception:
         fail("TEST1_CRASHED", traceback.format_exc()[-300:])
 
-    # TEST 2 — VFFinder (LLM)
-    vf_result = {}
-    try:
-        vf_result = test_vffinder_analysis()
-    except Exception:
-        fail("TEST2_CRASHED", traceback.format_exc()[-300:])
-
-    # TEST 3 — Full AnalyzerAgent
+    # TEST 2 — Full AnalyzerAgent
     analysis = {}
     try:
         analysis = await test_analyzer_agent()

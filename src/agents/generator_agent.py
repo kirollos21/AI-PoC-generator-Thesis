@@ -585,6 +585,9 @@ class GeneratorAgent(BaseAgent):
             code_analysis=analysis.get("code_analysis"),
             confidence_score=analysis.get("confidence_score"),
             recommendations=analysis.get("recommendations", []),
+            exploit_primitives=analysis.get("exploit_primitives"),
+            patch_completeness=analysis.get("patch_completeness"),
+            detected_cwe=analysis.get("detected_cwe"),
         )
 
         # Build SourceCodeContext if available
@@ -662,6 +665,8 @@ class GeneratorAgent(BaseAgent):
                         vulnerability_type=vuln_type,
                         cvss_score=float(analysis.get("cvss_score", 0)) if analysis else 0.0,
                         attack_complexity=str(analysis.get("attack_complexity", "")) if analysis else "",
+                        is_multi_step=bool(analysis.get("is_multi_step")) if analysis else False,
+                        num_stages=len(analysis.get("exploit_stages") or []) if analysis else 0,
                     )
                     network_name = self.settings.validation.target_network_name
                     agentic = AgenticExploitGenerator(
@@ -1051,6 +1056,7 @@ class GeneratorAgent(BaseAgent):
                     vulnerability_type=vulnerability_type,
                     outer_iteration=iteration,
                     dimensional_score=dimensional_score,
+                    analysis_context=analysis,
                 )
                 # Prepend merged context from ALL prior sessions so reconnaissance,
                 # observations, and approaches from earlier (potentially richer)
@@ -1082,6 +1088,7 @@ class GeneratorAgent(BaseAgent):
                     attempt_history=[],
                     cve_id=cve_id,
                     vulnerability_type=vulnerability_type,
+                    analysis_context=analysis,
                 )
 
             # Technique blacklist for the new session
@@ -1117,6 +1124,8 @@ class GeneratorAgent(BaseAgent):
                         vulnerability_type=vulnerability_type,
                         cvss_score=float(analysis.get("cvss_score", 0)) if analysis else 0.0,
                         attack_complexity=str(analysis.get("attack_complexity", "")) if analysis else "",
+                        is_multi_step=bool(analysis.get("is_multi_step")) if analysis else False,
+                        num_stages=len(analysis.get("exploit_stages") or []) if analysis else 0,
                     )
                     network_name = self.settings.validation.target_network_name
                     agentic = AgenticExploitGenerator(
