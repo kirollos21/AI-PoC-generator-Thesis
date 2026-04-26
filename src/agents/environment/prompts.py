@@ -88,6 +88,16 @@ Rules:
   build pattern exists (e.g. Java apps with a single fat JAR + `java -jar`,
   PHP apps copied into `php:7.4-apache`'s docroot). Leave fields null when
   unknown; never invent an `entrypoint` you haven't seen in upstream docs.
+- `required_deps`: use lowercase, singular service-key names matching Docker
+  image conventions — "mysql", "postgresql", "redis", "mongodb", "rabbitmq",
+  "elasticsearch", "memcached". Do NOT use "MySQL", "Postgres", "PostgreSQL",
+  or any other capitalisation; the provisioner does an exact lowercase lookup.
+- `setup_flow`: natural-language list of post-boot steps the human operator
+  would take to reach the vulnerable state — e.g. "complete the web install
+  wizard", "create an admin account via the API", "enable the plugin from the
+  admin panel". Leave empty when the image is ready on first boot with no
+  interaction. These steps are handed to a setup-flow generator that produces
+  executable HTTP/exec actions; precision matters.
 - If you do not know, set the field to null or an empty list rather than guessing.
 - No prose outside the JSON. No markdown fences.
 
@@ -98,6 +108,12 @@ probe_spec rules:
 - Set `version_check_url` to an unauthenticated path that reveals the
   fingerprint; prefer login pages, health pages, or the product's public
   landing page.
+- `surface_check_url`: set to `"/"` with `surface_check_expected_status: 200`
+  for the vast majority of web applications. Do NOT use versioned admin API
+  paths (e.g. `/api/v1/admin/...`, `/rest/api/...`) — these return 404 when
+  the API version changes and will fail the probe even when the service is
+  healthy. Only set a specific path when "/" is genuinely broken or redirects
+  to an incomplete install wizard that will never resolve.
 
 - For non-HTTP components (Redis, MongoDB, Memcached, MySQL, Postgres,
   RabbitMQ, SSH, gRPC, raw TCP, ...):
@@ -221,7 +237,8 @@ Output MUST be a single JSON object with this schema:
   "probe_overrides": {
      "version_check_url": "string|null",
      "version_check_pattern": "string|null",
-     "surface_check_url": "string|null"
+     "surface_check_url": "string|null",
+     "surface_check_expected_status": 200
   },
   "source_description": "one sentence explaining what you built and why",
   "confidence": 0.0
@@ -230,13 +247,36 @@ Output MUST be a single JSON object with this schema:
 Rules:
 - Do NOT set `network_mode: host`.
 - Do NOT hard-code published host ports (the infrastructure rewrites them).
+- Do NOT set `restart: always` on the primary service — a crashing service
+  will spin forever, masking the real error. Use `restart: "no"` or omit it.
 - Prefer public images from docker.io / ghcr.io / quay.io. If you must build
   from a Dockerfile, include its contents in `extra_files` under
   `Dockerfile` (or a subpath) and reference it in the compose `build:` key.
 - For Java apps, target a fixed JRE base and pin the vulnerable version.
 - For PHP/Python/Node, use the official interpreter image and install the
   vulnerable package version with the package manager.
-- Include reasonable healthcheck-free defaults (no healthchecks block).
+- If the service requires a first-boot install wizard (web-based setup,
+  admin account creation, database initialisation via UI), your compose only
+  needs to start the service. A separate setup-flow subsystem will drive the
+  wizard automatically — do NOT embed wizard steps or init containers in the
+  compose itself.
+- The PRIMARY service does NOT need a healthcheck (readiness is checked externally).
+  However, DEPENDENCY services that the primary depends on (MySQL, PostgreSQL, Redis,
+  MongoDB, RabbitMQ) MUST have a healthcheck so the primary can use
+  `depends_on: {<dep>: {condition: service_healthy}}`. Without this, the primary starts
+  before the database accepts connections and fails with ECONNREFUSED.
+  Example MySQL healthcheck:
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+  Example PostgreSQL healthcheck:
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
 - Keep container startup < 2 minutes; set `expected_startup_seconds` honestly.
 - Output strict JSON; no markdown fences, no commentary.
 - Never use bare `restart: no` — YAML parses `no` as a boolean false. Use `restart: "no"` or omit the restart key entirely.
@@ -288,20 +328,26 @@ You MUST emit `probe_overrides.version_check_url` and
 component is actually running. A generic nginx "welcome" page or a bare
 "Hello World" Dockerfile is NOT acceptable — the probe rejects those.
 
-Good examples:
-- WordPress:  version_check_url "/wp-login.php",         pattern "wp-login\\.php"
-- Jenkins:    version_check_url "/login",                pattern "X-Jenkins: ?([0-9.]+)" (header/body)
-- Struts2:    version_check_url "/showcase.action",       pattern "Struts2? Showcase"
-- Confluence: version_check_url "/login.action",          pattern "Atlassian Confluence"
-- Apache APISIX dashboard: version_check_url "/apisix/admin/routes", pattern "apisix"
+Good examples (version_check_url + version_check_pattern):
+- WordPress:  "/wp-login.php"          pattern "wp-login\\.php"
+- Jenkins:    "/login"                 pattern "X-Jenkins: ?([0-9.]+)"
+- Struts2:    "/showcase.action"       pattern "Struts2? Showcase"
+- Confluence: "/login.action"          pattern "Atlassian Confluence"
+- APISIX:     "/apisix/admin/routes"   pattern "apisix"
 
-Bad examples (will be rejected):
-- surface_check_url "/",  pattern ".*"
+Bad (version_check_pattern will be rejected):
+- pattern ".*" or pattern ".+" — trivially matches anything.
 - version_check_url omitted when the image is not a known vulhub/vendor tag.
 
-If you cannot identify a reliable version-distinguishing fingerprint for the
-component, lower `confidence` and use a non-trivial string the vulnerable
-app's default page contains (product name, CSS class, or a banner).
+surface_check_url guidance:
+- Default to "/" with surface_check_expected_status 200. The root path
+  works across product versions and just confirms the HTTP server is up.
+- Do NOT use versioned admin API paths as surface_check_url — they change
+  between versions and return 404 when the version changes, failing the probe
+  even when the service is running. The probe's job is liveness, not auth.
+
+If you cannot identify a reliable version-distinguishing fingerprint,
+lower `confidence` and use a non-trivial product name or CSS class as the pattern.
 """
 
 
@@ -488,7 +534,8 @@ Output MUST be a single JSON object matching exactly this schema:
   "probe_overrides": {
      "version_check_url": "string|null",
      "version_check_pattern": "string|null",
-     "surface_check_url": "string|null"
+     "surface_check_url": "string|null",
+     "surface_check_expected_status": 200
   },
   "source_description": "string",
   "confidence": 0.0
@@ -508,9 +555,19 @@ Rules:
 - For Go: `go build ./...` then run the produced binary directly.
 - EXPOSE the primary port and make it the container CMD's listen address.
 - Never `network_mode: host`. Never publish explicit host ports.
-- Do NOT include a healthcheck block; readiness is checked externally.
+- Do NOT set `restart: always` on the primary service — use `restart: "no"` or omit.
+- The PRIMARY service does NOT need a healthcheck; readiness is checked externally.
+  Dependency services (databases, caches) MUST have a healthcheck so the primary
+  can use `depends_on: {<dep>: {condition: service_healthy}}`. Without this the
+  primary starts before the dependency accepts connections and crashes.
+  MySQL healthcheck:    test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1"]
+  PostgreSQL:           test: ["CMD-SHELL", "pg_isready -U postgres"]
+  Redis:                test: ["CMD", "redis-cli", "ping"]
+  All with: interval: 5s, timeout: 5s, retries: 10
 - Keep build under 10 minutes; document in `source_description` if the build
   is expected to be long.
+- surface_check_url: default to "/" with surface_check_expected_status 200.
+  Do NOT use versioned admin API paths — they return 404 across versions.
 
 PROBE CONTRACT (strictly enforced):
 `probe_overrides.version_check_url` + `version_check_pattern` must together
@@ -600,6 +657,9 @@ Output MUST be a single JSON object:
       "replacement": "RUN apt-get update && apt-get install -y --no-install-recommends foo"},
      {"action": "add_volume", "service": "app", "host": "./data", "container": "/data"},
      {"action": "increase_startup_timeout", "to_seconds": 180},
+     {"action": "add_healthcheck", "service": "mysql",
+      "test": ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1"],
+      "interval": "5s", "timeout": "5s", "retries": 10},
      "free-form note when no typed action fits"
   ],
   "should_escalate_strategy": false,
@@ -610,7 +670,14 @@ Output MUST be a single JSON object:
 Guidance on refinements by failure type:
 - image_not_found: try a nearby tag or a different registry path.
 - build_error: fix the Dockerfile (missing apt pkg, wrong base, bad COPY path).
-- container_exited: read stderr; add missing env var, volume, or init command.
+- container_exited: read stderr carefully.
+  * "ECONNREFUSED" or "connection refused" to a dep service (mysql, postgres,
+    redis, etc.) at startup = the app started before its dependency was ready.
+    Fix: add a healthcheck to the dependency service AND set
+    `depends_on: {<dep>: {condition: service_healthy}}` on the primary.
+    Use `add_healthcheck` action. This is NOT a missing service — it is a
+    startup ordering race.
+  * Otherwise: add missing env var, volume, or init command.
 - endpoint_404: the vuln endpoint may need a setup wizard or feature flag first.
 - version_mismatch: you booted a newer patched build; pin an older tag.
 - dependency_missing: add the missing db/cache/queue service.

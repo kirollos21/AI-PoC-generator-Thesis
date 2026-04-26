@@ -146,16 +146,32 @@ class SetupFlowGenerator:
     # -------- internals --------
 
     def _call_llm(self, system: str, user: str) -> str:
-        """Invoke the underlying Anthropic/OpenAI client and return raw text."""
+        """Invoke the underlying Anthropic/OpenAI client and return raw text.
+
+        Uses prompt caching on Anthropic so repeated refinement calls within
+        the same provisioning attempt don't re-tokenise the (large) system prompt.
+        """
         cfg = self.llm_client.config
         if cfg.provider == "anthropic":
-            message = self.llm_client.client.messages.create(
-                model=cfg.model,
-                max_tokens=cfg.max_tokens,
-                temperature=cfg.temperature,
-                system=system,
-                messages=[{"role": "user", "content": user}],
-            )
+            system_block = [
+                {"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}
+            ]
+            try:
+                message = self.llm_client.client.messages.create(
+                    model=cfg.model,
+                    max_tokens=cfg.max_tokens,
+                    temperature=cfg.temperature,
+                    system=system_block,
+                    messages=[{"role": "user", "content": user}],
+                )
+            except TypeError:
+                message = self.llm_client.client.messages.create(
+                    model=cfg.model,
+                    max_tokens=cfg.max_tokens,
+                    temperature=cfg.temperature,
+                    system=system,
+                    messages=[{"role": "user", "content": user}],
+                )
             return message.content[0].text
         response = self.llm_client.client.chat.completions.create(
             model=cfg.model,

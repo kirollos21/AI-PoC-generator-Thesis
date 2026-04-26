@@ -193,6 +193,21 @@ class SetupFlowRunner:
                 )
                 step_vars = {}
 
+            # Log step result so failures are visible in INFO-level output
+            if outcome.status != StepStatus.SUCCESS:
+                self._logger.info(
+                    "step_failed",
+                    step=i,
+                    kind=outcome.kind,
+                    status=outcome.status.value if hasattr(outcome.status, "value") else str(outcome.status),
+                    http_status=outcome.http_status_code,
+                    http_method=outcome.http_request_method,
+                    http_url=outcome.http_request_url,
+                    http_response=str(outcome.http_response_excerpt or "")[:300],
+                    error=outcome.error_message,
+                    duration_s=round(outcome.duration_seconds or 0, 1),
+                )
+
             outcomes.append(outcome)
             variables.update(step_vars)
             if outcome.status != StepStatus.SUCCESS:
@@ -227,7 +242,14 @@ class SetupFlowRunner:
 
         if isinstance(action, (HttpRequest, WaitForHttp)):
             res = self.http.execute(action)
-            return self._http_outcome(index, action, res), self._http_extracts(action, res)
+            http_out = self._http_outcome(index, action, res)
+            try:
+                step_vars = self._http_extracts(action, res)
+            except SetupFlowError as e:
+                # Preserve HTTP details even when extraction fails (required cookie/header missing)
+                from dataclasses import replace as dc_replace
+                return dc_replace(http_out, status=StepStatus.FAILED, error_message=str(e)), {}
+            return http_out, step_vars
 
         if isinstance(action, DockerExec):
             res = self.exec.execute_once(action)

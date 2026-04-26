@@ -83,8 +83,9 @@ _DEP_PRIMARY_ENV: dict[str, dict[str, str]] = {
         "MYSQL_USER": "root",
         "MYSQL_PASSWORD": "root",
         "DATABASE_URL": "mysql://root:root@mysql/app",
-        # Ghost / Knex-style (double-underscore path notation)
-        "database__client": "mysql",
+        # Knex-style double-underscore env vars (Node.js apps using Knex ORM)
+        # mysql2 is the correct driver name for MySQL connections in Knex
+        "database__client": "mysql2",
         "database__connection__host": "mysql",
         "database__connection__port": "3306",
         "database__connection__user": "root",
@@ -97,7 +98,8 @@ _DEP_PRIMARY_ENV: dict[str, dict[str, str]] = {
         "MYSQL_USER": "root",
         "MYSQL_PASSWORD": "root",
         "DATABASE_URL": "mysql://root:root@mariadb/app",
-        "database__client": "mysql",
+        # Knex-style — mysql2 driver
+        "database__client": "mysql2",
         "database__connection__host": "mariadb",
         "database__connection__port": "3306",
         "database__connection__user": "root",
@@ -110,6 +112,14 @@ _DEP_PRIMARY_ENV: dict[str, dict[str, str]] = {
         "PGUSER": "postgres",
         "PGPASSWORD": "postgres",
         "DATABASE_URL": "postgresql://postgres:postgres@postgres/app",
+        # Knex-style double-underscore env vars (Node.js apps using Knex ORM)
+        # pg is the correct driver name for PostgreSQL connections in Knex
+        "database__client": "pg",
+        "database__connection__host": "postgres",
+        "database__connection__port": "5432",
+        "database__connection__user": "postgres",
+        "database__connection__password": "postgres",
+        "database__connection__database": "app",
     },
     "postgresql": {
         "PGHOST": "postgresql",
@@ -117,6 +127,13 @@ _DEP_PRIMARY_ENV: dict[str, dict[str, str]] = {
         "PGUSER": "postgres",
         "PGPASSWORD": "postgres",
         "DATABASE_URL": "postgresql://postgres:postgres@postgresql/app",
+        # Knex-style — pg driver
+        "database__client": "pg",
+        "database__connection__host": "postgresql",
+        "database__connection__port": "5432",
+        "database__connection__user": "postgres",
+        "database__connection__password": "postgres",
+        "database__connection__database": "app",
     },
     "redis": {
         "REDIS_HOST": "redis",

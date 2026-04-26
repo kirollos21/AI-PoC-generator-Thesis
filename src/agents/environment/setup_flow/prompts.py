@@ -105,6 +105,9 @@ Hard rules:
 - Prefer wait_for_http / wait_for_exec over fixed sleeps.
 - Do not include `"localhost"` in any path or URL; the runner addresses
   the target by compose service name.
+- For POST/PUT/PATCH requests to API endpoints use `"follow_redirects": false`.
+  A redirect on a POST (301/302) converts it to a GET and silently drops the
+  body. If you need to follow a redirect, do it as an explicit second step.
 - Keep the flow minimal: only what the CVE actually requires to expose
   its vulnerable surface. Do NOT add hardening, create extra users, or
   install unrelated modules.
@@ -128,6 +131,14 @@ B. **CSRF-then-POST** — many install wizards expose a GET endpoint that
        2. http_request POST /<wizard-submit>  with `{{token}}` or `Cookie: ...`.
    Use `extract.cookie_name` for cookies and `extract.regex` against
    `body` (e.g. `name="_token" value="(\\\\w+)"`) for HTML form tokens.
+   **IMPORTANT**: Do NOT apply CSRF-first to first-boot admin-creation endpoints.
+   Products like Ghost, Strapi, Mautic, and similar modern API-first apps expose
+   their initial admin registration as a single authenticated-free POST endpoint
+   (intentionally open so the first admin can be created). These routes reject
+   unknown cookies/tokens and only need a correctly-shaped JSON body. Adding a
+   prior GET step or sending a stale cookie will often cause the POST to fail.
+   Only use CSRF-first when you see the response headers (`Set-Cookie`, `X-CSRF-Token`,
+   `WWW-Authenticate`) indicate a token is expected on the POST.
 
 C. **JSON vs form bodies** — modern admin APIs (Ghost, Strapi, GitLab v4,
    Mautic v2, Nextcloud OCS, Joomla 4 API) want `body_json` with
@@ -139,8 +150,8 @@ C. **JSON vs form bodies** — modern admin APIs (Ghost, Strapi, GitLab v4,
 
 D. **First-boot install endpoints** — some products require a specific
    payload shape:
-       - Ghost: POST /ghost/api/admin/authentication/setup/ with
-         `body_json={"setup":[{"name":..,"email":..,"password":..,"blogTitle":..}]}`
+       - Ghost: POST /ghost/api/admin/authentication/setup (no trailing slash),
+         body_json with keys name/email/password/blogTitle, expect 201.
        - GitLab: POST /users/sign_up via Devise, may need rails console.
        - Joomla 4 install: 5-step wizard via /installation/index.php?task=...
        - Strapi: POST /admin/register-admin with JSON.
@@ -178,13 +189,21 @@ Probe overrides:
   `config_check_expected_output`. The provisioner merges these on top of
   the strategy's defaults so the readiness probe targets the post-setup
   state. Omit the block entirely when the defaults already work.
-- For `surface_check_url` + `surface_check_expected_status`: prefer the
-  app root path ("/") with status 200 unless you have verified that a
-  specific authenticated endpoint reliably returns a non-200 status on
-  this exact product version. Do NOT set `surface_check_expected_status`
-  to 401/403 for admin API paths — those paths often change between
-  versions and return 404 instead, causing the probe to fail even when
-  the service is healthy.
+- For `surface_check_url` + `surface_check_expected_status`: STRONGLY prefer
+  the app root path ("/") with `surface_check_expected_status: 200`. This is
+  the safest choice: the root path works across all versions and just verifies
+  the service is responding.
+  NEVER set `surface_check_expected_status` to 401 or 403 — admin API paths
+  (e.g. `/api/admin/*`, `/rest/api/*`, any versioned API path) change between
+  product versions and frequently return 404 instead, causing the probe to fail
+  even when the service is running correctly. The probe's job is to confirm the
+  container is serving HTTP — not to validate authentication state.
+  Only override `surface_check_url` away from "/" when:
+    (a) the root "/" path itself is broken or redirects to an install wizard
+        that will not finish successfully, AND
+    (b) you know a reliable stable URL for the POST-setup state.
+  When in doubt, omit probe_overrides entirely — the default "/" + 200 works
+  for the vast majority of web applications.
 
 Refinement:
 - When a previous attempt is attached, read the failed step carefully,
@@ -298,10 +317,12 @@ def build_user_prompt(
         parts.append(
             "\nProduce a REFINED action list that addresses the failure. "
             "You MAY assume already-captured variables are present. "
-            "If the failure points at an unfamiliar wizard, START the "
-            "refined flow with a discovery probe (see playbook A) so the "
-            "next round has the response headers needed to choose the "
-            "correct concrete shape."
+            "If the failed-step transcript above shows a concrete HTTP "
+            "response (status code, body, headers), use that evidence directly "
+            "to fix the request — do NOT add a discovery probe just to re-read "
+            "what you already have. Only start with a discovery probe (playbook A) "
+            "when the transcript is absent or contains no useful signal about "
+            "the correct URL, method, or body shape."
         )
     else:
         parts.append("\nProduce the action list now.")

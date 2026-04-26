@@ -150,7 +150,9 @@ class FailureDiagnoser:
         prior_summary = None
         if prior_attempts:
             prior_summary = "; ".join(
-                f"#{i+1}: strategy={a.strategy.value} progress={a.progress_score:.2f}"
+                f"#{i+1}: strategy={a.strategy.value} "
+                f"failure={getattr(a, 'failure_type', None) or guess_failure_type(a.hard_stdout or '', a.hard_stderr or '', '') or 'unknown'} "
+                f"progress={a.progress_score:.2f}"
                 for i, a in enumerate(prior_attempts[-5:])
             )
 
@@ -282,6 +284,7 @@ class FailureDiagnoser:
         outcome: AttemptOutcome,
     ) -> tuple[list[str], bool, Optional[StrategyName]]:
         """Return (suggestions, escalate_flag, next_strategy_hint)."""
+        logs = "\n".join(outcome.container_logs.values()) if outcome.container_logs else ""
         if ft == EnvFailureType.IMAGE_NOT_FOUND:
             return (
                 [
@@ -304,6 +307,18 @@ class FailureDiagnoser:
                 None,
             )
         if ft == EnvFailureType.CONTAINER_EXITED:
+            # Detect ECONNREFUSED at startup: app started before dependency was ready.
+            # This requires a healthcheck on the dep + depends_on: service_healthy.
+            if "econnrefused" in logs.lower() or "connection refused" in logs.lower():
+                return (
+                    [
+                        "Startup race: app started before its dependency service accepted "
+                        "connections. Add a healthcheck to the dependency and set "
+                        "`depends_on: {<dep>: {condition: service_healthy}}` on the primary.",
+                    ],
+                    False,
+                    None,
+                )
             return (
                 [
                     "Read the container log tail; add the missing env var or command.",
