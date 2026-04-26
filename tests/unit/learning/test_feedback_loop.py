@@ -83,7 +83,7 @@ class TestFeedbackLoop:
         client._async_client.ltrim = AsyncMock()
         client._async_client.expire = AsyncMock()
         client._async_client.lrange = AsyncMock(return_value=[])
-        client._async_client.scan_iter = AsyncMock()
+        client._async_client.scan_iter = MagicMock()
         return client
 
     @pytest.fixture

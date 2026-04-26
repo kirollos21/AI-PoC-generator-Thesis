@@ -633,6 +633,8 @@ class GeneratorAgent(BaseAgent):
         analysis = message.payload.get("analysis")
         target_url = message.payload.get("target_url", "http://localhost:8080")
         workflow_id = message.payload.get("workflow_id")
+        env_handle = message.payload.get("environment_handle") or {}
+        workflow_network = env_handle.get("workflow_network_name")
 
         if not cve_id or not analysis:
             raise GenerationException("cve_id and analysis are required")
@@ -668,12 +670,11 @@ class GeneratorAgent(BaseAgent):
                         is_multi_step=bool(analysis.get("is_multi_step")) if analysis else False,
                         num_stages=len(analysis.get("exploit_stages") or []) if analysis else 0,
                     )
-                    network_name = self.settings.validation.target_network_name
                     agentic = AgenticExploitGenerator(
                         docker_client=self.docker_client,
                         max_steps=adjusted_steps,
                         total_timeout=self.settings.agent.agentic_total_timeout,
-                        network_name=network_name,
+                        network_name=workflow_network,
                     )
                     result = await agentic.generate(
                         cve_id=cve_id,
@@ -853,6 +854,8 @@ class GeneratorAgent(BaseAgent):
         analysis = message.payload.get("analysis", {})
         target_url = message.payload.get("target_url", "")
         prev_session_summary_raw = message.payload.get("session_summary")
+        env_handle = message.payload.get("environment_handle") or {}
+        workflow_network = env_handle.get("workflow_network_name")
 
         if not previous_exploit:
             raise GenerationException("previous_exploit is required for refinement")
@@ -1127,12 +1130,11 @@ class GeneratorAgent(BaseAgent):
                         is_multi_step=bool(analysis.get("is_multi_step")) if analysis else False,
                         num_stages=len(analysis.get("exploit_stages") or []) if analysis else 0,
                     )
-                    network_name = self.settings.validation.target_network_name
                     agentic = AgenticExploitGenerator(
                         docker_client=self.docker_client,
                         max_steps=adjusted_steps,
                         total_timeout=self.settings.agent.agentic_total_timeout,
-                        network_name=network_name,
+                        network_name=workflow_network,
                     )
                     # Pass reconnaissance from the richest prior session so that
                     # if the pre-flight check fails intermittently, the new session

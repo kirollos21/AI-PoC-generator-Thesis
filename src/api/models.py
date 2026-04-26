@@ -226,55 +226,6 @@ class PatternStatsResponse(BaseModel):
 
 
 # ============================================================================
-# Cache Models
-# ============================================================================
-
-class CacheStatsResponse(BaseModel):
-    """Cache statistics response."""
-
-    cache_size: int
-    max_pool_size: int
-    cache_hit_rate: float
-    available_environments: int
-    in_use_environments: int
-    cache_hits: int
-    cache_misses: int
-    environments_created: int
-    environments_reused: int
-    environments_evicted: int
-
-
-class CacheWarmupRequest(BaseModel):
-    """Request to warm up cache."""
-
-    template_configs: list[tuple[str, int]] = Field(
-        ...,
-        description="List of (template_name, count) tuples"
-    )
-
-    model_config = ConfigDict(
-        json_schema_extra={
-            "example": {
-                "template_configs": [["sqli", 2], ["xss", 1]]
-            }
-        }
-    )
-
-
-class EnvironmentResponse(BaseModel):
-    """Environment information response."""
-
-    environment_id: str
-    template_name: str
-    age: float
-    idle_time: float
-    usage_count: int
-    is_available: bool
-    created_at: datetime
-    last_used: datetime
-
-
-# ============================================================================
 # Error Models
 # ============================================================================
 

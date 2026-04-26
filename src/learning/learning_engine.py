@@ -330,10 +330,11 @@ class LearningEngine:
             score += 0.2
         weight_sum += 0.2
 
-        # Attack vector (weight: 0.15)
-        if features.get("attack_vector") == pattern.attack_vector:
-            score += 0.15
-        weight_sum += 0.15
+        # Attack vector (weight: 0.15) — skip when pattern has no data for this field
+        if pattern.attack_vector:
+            if features.get("attack_vector") == pattern.attack_vector:
+                score += 0.15
+            weight_sum += 0.15
 
         # CVSS score similarity (weight: 0.1)
         pattern_features = pattern.metadata.get("features", {})

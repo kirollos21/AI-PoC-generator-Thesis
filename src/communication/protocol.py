@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Optional
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 
 def _serialize_for_json(obj: Any) -> Any:
@@ -63,7 +63,10 @@ class ActionType(str, Enum):
 
     # Validator actions
     VALIDATE_EXPLOIT = "validate_exploit"
-    SETUP_ENVIRONMENT = "setup_environment"
+
+    # Environment provisioning (LLM-driven, CVE-only)
+    PROVISION_ENVIRONMENT = "provision_environment"
+    TEARDOWN_ENVIRONMENT = "teardown_environment"
 
     # Reporting actions
     GENERATE_REPORT = "generate_report"
@@ -133,13 +136,12 @@ class Message(BaseModel):
     metadata: MessageMetadata = Field(default_factory=MessageMetadata)
     error: Optional[dict[str, Any]] = Field(default=None)
 
-    @field_validator("correlation_id")
-    @classmethod
-    def set_correlation_id(cls, v: Optional[str], info) -> str:
-        """Set correlation_id to message_id if not provided."""
-        if v is None:
-            return info.data.get("message_id", str(uuid.uuid4()))
-        return v
+    @model_validator(mode="after")
+    def set_correlation_id(self) -> "Message":
+        """Default correlation_id to message_id when not explicitly supplied."""
+        if self.correlation_id is None:
+            self.correlation_id = self.message_id
+        return self
 
     def to_dict(self) -> dict[str, Any]:
         """Convert message to dictionary for serialization."""

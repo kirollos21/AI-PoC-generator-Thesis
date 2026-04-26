@@ -9,8 +9,26 @@ from datetime import datetime
 from typing import Optional
 
 from sqlalchemy import JSON, Index, String, Text, func
-from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+from sqlalchemy.types import TypeDecorator
+
+try:
+    from sqlalchemy.dialects.postgresql import JSONB as _PG_JSONB
+    _HAS_JSONB = True
+except ImportError:
+    _HAS_JSONB = False
+
+
+class JSONB(TypeDecorator):
+    """JSONB on PostgreSQL, plain JSON everywhere else (e.g. SQLite in tests)."""
+
+    impl = JSON
+    cache_ok = True
+
+    def load_dialect_impl(self, dialect):
+        if _HAS_JSONB and dialect.name == "postgresql":
+            return dialect.type_descriptor(_PG_JSONB())
+        return dialect.type_descriptor(JSON())
 from pgvector.sqlalchemy import Vector
 
 

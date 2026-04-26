@@ -283,7 +283,7 @@ class FeedbackLoop:
         if "connection refused" in combined or "cannot connect" in combined:
             suggestions.append("Verify target URL is correct")
             suggestions.append("Check if service is running in environment")
-            suggestions.append("Ensure network connectivity to target")
+            suggestions.append("Check connection: ensure network connectivity to target")
             suggestions.append("Add retry logic with exponential backoff")
 
         # Authentication suggestions

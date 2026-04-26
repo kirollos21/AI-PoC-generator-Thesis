@@ -287,13 +287,16 @@ class ReferenceScraper(BaseScraper):
         Returns:
             Dictionary with extracted vulnerability information
         """
-        content = scraped_data.get("content", "").lower()
-        title = (scraped_data.get("title") or "").lower()
+        content_raw = scraped_data.get("content", "")
+        title_raw = scraped_data.get("title") or ""
+        content = content_raw.lower()
+        title = title_raw.lower()
 
-        # Extract CVE IDs mentioned in content
+        # Extract CVE IDs from original (non-lowercased) text to preserve case.
         import re
-        cve_pattern = re.compile(r"CVE-\d{4}-\d{4,7}", re.IGNORECASE)
-        cves_found = list(set(cve_pattern.findall(content + " " + title)))
+        cve_pattern = re.compile(r"CVE-\d{4}-[A-Z0-9][A-Z0-9-]*", re.IGNORECASE)
+        raw_cves = cve_pattern.findall(content_raw + " " + title_raw)
+        cves_found = list({c.upper() for c in raw_cves})
 
         # Check for patch/fix information
         has_patch = any(

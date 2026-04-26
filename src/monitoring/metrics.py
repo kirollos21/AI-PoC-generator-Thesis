@@ -409,21 +409,23 @@ class MetricsCollector:
             }
 
         # Calculate derived metrics
-        total = metrics["total_workflows"]
-        success = metrics["successful_workflows"]
+        total = metrics.get("total_workflows", 0)
+        success = metrics.get("successful_workflows", 0)
 
         metrics["success_rate"] = success / total if total > 0 else 0.0
         metrics["avg_time"] = (
-            metrics["total_time"] / total if total > 0 else 0.0
+            metrics.get("total_time", 0.0) / total if total > 0 else 0.0
         )
         metrics["avg_cost"] = (
-            metrics["total_cost"] / total if total > 0 else 0.0
+            metrics.get("total_cost", 0.0) / total if total > 0 else 0.0
         )
 
         # Calculate cache hit rate
-        total_cache = metrics["cache_hits"] + metrics["cache_misses"]
+        cache_hits = metrics.get("cache_hits", 0)
+        cache_misses = metrics.get("cache_misses", 0)
+        total_cache = cache_hits + cache_misses
         metrics["cache_hit_rate"] = (
-            metrics["cache_hits"] / total_cache if total_cache > 0 else 0.0
+            cache_hits / total_cache if total_cache > 0 else 0.0
         )
 
         return metrics

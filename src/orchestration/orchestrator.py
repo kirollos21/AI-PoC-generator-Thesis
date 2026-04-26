@@ -31,14 +31,13 @@ from src.orchestration.workflow import (
 from src.utils.exceptions import OrchestrationException
 from src.utils.pipeline_trace import create_trace, flush as flush_trace, record as trace_record
 
-# Import target management and exploit wrapping utilities
+# Import exploit wrapping utility. TargetManager has been removed in favor
+# of the LLM-driven EnvironmentAgent (see src/agents/environment/).
 try:
-    from src.agents.target_manager import TargetManager
     from src.agents.exploit_wrapper import ExploitWrapper
-    TARGET_MANAGER_AVAILABLE = True
+    EXPLOIT_WRAPPER_AVAILABLE = True
 except ImportError:
-    TARGET_MANAGER_AVAILABLE = False
-    TargetManager = None
+    EXPLOIT_WRAPPER_AVAILABLE = False
     ExploitWrapper = None
 
 logger = structlog.get_logger()
@@ -84,13 +83,8 @@ class Orchestrator(BaseAgent):
         self.enable_feedback_loop = enable_feedback_loop
         self.llm_provider = llm_provider
 
-        # Initialize target manager if available
-        self.target_manager = None
-        if TARGET_MANAGER_AVAILABLE and TargetManager:
-            self.target_manager = TargetManager()
-            self.logger.info("target_manager_initialized")
-
-        # Note: Analysis and generation are delegated to AnalyzerAgent and GeneratorAgent
+        # Note: Analysis and generation are delegated to AnalyzerAgent and GeneratorAgent.
+        # Environment provisioning is delegated to EnvironmentAgent (replaces TargetManager).
 
     def get_capabilities(self) -> list[AgentCapability]:
         """Return orchestrator capabilities."""
@@ -383,8 +377,38 @@ class Orchestrator(BaseAgent):
                 result=analysis_data,
             )
             await self._store_workflow(state_machine.context)
-            # Continue to generation
-            await self._start_generation(state_machine)
+
+            # Environment provisioning is mandatory — EnvironmentAgent is the
+            # sole source of the workflow network and target URL.
+            await self._start_env_provisioning(state_machine)
+
+        elif current_state == WorkflowState.PROVISIONING_ENV:
+            # EnvironmentAgent returns: {"handle": {...}}
+            handle_dict = message.payload.get("handle") or {}
+            status = (handle_dict.get("status") or "").lower()
+            if status == "ready":
+                state_machine.transition(
+                    WorkflowTransition.PROVISION_ENV_SUCCESS,
+                    result=handle_dict,
+                )
+                state_machine.context.metadata["environment_handle"] = handle_dict
+                state_machine.context.metadata["target_url"] = handle_dict.get("target_url_internal")
+                state_machine.context.metadata["target_deployed"] = True
+                await self._store_workflow(state_machine.context)
+                await self._start_generation(state_machine)
+            else:
+                # Honest failure path: skip generation/validation, go to reporting.
+                state_machine.transition(
+                    WorkflowTransition.PROVISION_ENV_FAILURE,
+                    result=handle_dict,
+                    error={
+                        "message": "Environment provisioning failed",
+                        "diagnostics": handle_dict.get("diagnostics") or {},
+                    },
+                )
+                state_machine.context.metadata["environment_handle"] = handle_dict
+                await self._store_workflow(state_machine.context)
+                await self._start_reporting(state_machine)
 
         elif current_state == WorkflowState.GENERATING:
             # GeneratorAgent returns: {"cve_id": ..., "workflow_id": ..., "exploit": {...}}
@@ -478,6 +502,7 @@ class Orchestrator(BaseAgent):
         failure_transitions = {
             WorkflowState.SCRAPING: WorkflowTransition.SCRAPE_FAILURE,
             WorkflowState.ANALYZING: WorkflowTransition.ANALYZE_FAILURE,
+            WorkflowState.PROVISIONING_ENV: WorkflowTransition.PROVISION_ENV_FAILURE,
             WorkflowState.GENERATING: WorkflowTransition.GENERATE_FAILURE,
             WorkflowState.VALIDATING: WorkflowTransition.VALIDATE_FAILURE,
             WorkflowState.REPORTING: WorkflowTransition.REPORT_FAILURE,
@@ -640,11 +665,87 @@ class Orchestrator(BaseAgent):
             )
             await self._store_workflow(state_machine.context)
 
-    async def _start_generation(self, state_machine: WorkflowStateMachine) -> None:
-        """Start generation phase with GeneratorAgent.
+    async def _start_env_provisioning(self, state_machine: WorkflowStateMachine) -> None:
+        """
+        Ask the EnvironmentAgent to provision a target for this CVE.
 
-        Deploys the vulnerable target *before* generation so the agentic
-        generator can probe it during exploit development.
+        The agent runs its own LLM-driven repair loop. When the response
+        arrives we either continue to generation (handle.status == ready)
+        or skip straight to reporting with honest diagnostics.
+        """
+        try:
+            cve_id = state_machine.context.cve_id
+            workflow_id = state_machine.context.workflow_id
+            analysis_result = state_machine.context.analysis_result or {}
+            scraping_result = state_machine.context.scraping_result or {}
+
+            self.logger.info(
+                "starting_env_provisioning",
+                cve_id=cve_id,
+                workflow_id=workflow_id,
+            )
+
+            env_agents = await self.agent_registry.find_agent_by_capability(
+                ActionType.PROVISION_ENVIRONMENT.value
+            )
+            if not env_agents:
+                # No env agent registered — provisioning is mandatory.
+                self.logger.error(
+                    "no_env_agents_found",
+                    workflow_id=workflow_id,
+                )
+                state_machine.transition(
+                    WorkflowTransition.PROVISION_ENV_FAILURE,
+                    error={
+                        "message": (
+                            "No agent registered for PROVISION_ENVIRONMENT; "
+                            "EnvironmentAgent must be started before workflows."
+                        ),
+                        "type": "EnvironmentAgentMissing",
+                    },
+                )
+                await self._store_workflow(state_machine.context)
+                return
+
+            env_agent = env_agents[0]
+            nvd_data = scraping_result.get("nvd_data") or scraping_result
+
+            request = create_request(
+                sender=self.agent_id,
+                recipient=env_agent.agent_id,
+                action=ActionType.PROVISION_ENVIRONMENT,
+                payload={
+                    "workflow_id": workflow_id,
+                    "cve_id": cve_id,
+                    "analysis": analysis_result,
+                    "scraping": scraping_result,
+                    "nvd_data": nvd_data,
+                },
+                priority=Priority.HIGH,
+            )
+            await self.message_broker.send_message(request)
+
+            self.logger.info(
+                "env_provisioning_request_sent",
+                workflow_id=workflow_id,
+                env_agent=env_agent.agent_id,
+            )
+
+        except Exception as e:
+            self.logger.error("env_provisioning_dispatch_failed", error=str(e))
+            state_machine.transition(
+                WorkflowTransition.PROVISION_ENV_FAILURE,
+                error={"message": str(e), "type": type(e).__name__},
+            )
+            await self._store_workflow(state_machine.context)
+            await self._start_reporting(state_machine)
+
+    async def _start_generation(self, state_machine: WorkflowStateMachine) -> None:
+        """
+        Start generation phase with GeneratorAgent.
+
+        Requires an EnvironmentHandle populated by the EnvironmentAgent; the
+        legacy TargetManager deploy path has been removed.
         """
         try:
             analysis_result = state_machine.context.analysis_result or {}
@@ -658,24 +759,6 @@ class Orchestrator(BaseAgent):
                 cve_id=cve_id,
                 workflow_id=workflow_id,
             )
-
-            # Deploy target early so the agentic generator can probe it
-            if (self.target_manager
-                    and TARGET_MANAGER_AVAILABLE
-                    and not state_machine.context.metadata.get("target_deployed")):
-                try:
-                    target_info = await self.target_manager.deploy_target(
-                        vuln_type=vuln_type, cve_id=cve_id,
-                    )
-                    target_url = target_info.get("target_url", target_url)
-                    state_machine.context.metadata["target_url"] = target_url
-                    state_machine.context.metadata["target_deployed"] = True
-                    self.logger.info(
-                        "target_deployed_for_generation",
-                        vuln_type=vuln_type, target_url=target_url,
-                    )
-                except Exception as e:
-                    self.logger.warning("target_deployment_failed_before_generation", error=str(e))
 
             # Find generator agents
             generator_agents = await self.agent_registry.find_agent_by_capability(
@@ -693,16 +776,19 @@ class Orchestrator(BaseAgent):
 
             generator = generator_agents[0]
 
+            gen_payload = {
+                "workflow_id": workflow_id,
+                "cve_id": cve_id,
+                "analysis": analysis_result,
+                "target_url": target_url,
+            }
+            if env_handle:
+                gen_payload["environment_handle"] = env_handle
             request = create_request(
                 sender=self.agent_id,
                 recipient=generator.agent_id,
                 action=ActionType.GENERATE_EXPLOIT,
-                payload={
-                    "workflow_id": workflow_id,
-                    "cve_id": cve_id,
-                    "analysis": analysis_result,
-                    "target_url": target_url,
-                },
+                payload=gen_payload,
                 priority=Priority.HIGH,
             )
 
@@ -757,16 +843,20 @@ class Orchestrator(BaseAgent):
             generator = generator_agents[0]
 
             # Send refinement request
+            refine_payload = {
+                "workflow_id": workflow_id,
+                "cve_id": cve_id,
+                "exploit_code": exploit_code,
+                "feedback": validation_feedback,
+            }
+            env_handle = state_machine.context.metadata.get("environment_handle")
+            if env_handle:
+                refine_payload["environment_handle"] = env_handle
             request = create_request(
                 sender=self.agent_id,
                 recipient=generator.agent_id,
                 action=ActionType.REFINE_EXPLOIT,
-                payload={
-                    "workflow_id": workflow_id,
-                    "cve_id": cve_id,
-                    "exploit_code": exploit_code,
-                    "feedback": validation_feedback,
-                },
+                payload=refine_payload,
                 priority=Priority.HIGH,
             )
 
@@ -854,29 +944,13 @@ class Orchestrator(BaseAgent):
             analysis_result = state_machine.context.analysis_result or {}
             vuln_type = analysis_result.get("vulnerability_type", "unknown")
 
-            # Deploy target if not already deployed during generation phase
+            # The EnvironmentAgent populates target_url + environment_handle
+            # during PROVISIONING_ENV; this path only reads them.
             target_url = state_machine.context.metadata.get("target_url")
-            if (self.target_manager
-                    and TARGET_MANAGER_AVAILABLE
-                    and not state_machine.context.metadata.get("target_deployed")):
-                try:
-                    target_info = await self.target_manager.deploy_target(
-                        vuln_type=vuln_type,
-                        cve_id=cve_id,
-                    )
-                    target_url = target_info.get("target_url", target_url)
-                    state_machine.context.metadata["target_url"] = target_url
-                    state_machine.context.metadata["target_deployed"] = True
-                    self.logger.info(
-                        "target_deployed",
-                        vuln_type=vuln_type,
-                        target_url=target_url,
-                    )
-                except Exception as e:
-                    self.logger.warning("target_deployment_failed", error=str(e))
+            env_handle = state_machine.context.metadata.get("environment_handle")
 
             # Wrap exploit with validation enhancements
-            if TARGET_MANAGER_AVAILABLE and ExploitWrapper:
+            if EXPLOIT_WRAPPER_AVAILABLE and ExploitWrapper:
                 try:
                     exploit_data = ExploitWrapper.enhance_exploit_dict(
                         exploit_data,
@@ -897,17 +971,20 @@ class Orchestrator(BaseAgent):
                 exploit_data["cve_description"] = cve_description
 
             # Send validation request with vuln_type
+            validation_payload = {
+                "workflow_id": workflow_id,
+                "cve_id": cve_id,
+                "exploit": exploit_data,
+                "vuln_type": vuln_type,
+                "target_url": target_url,
+            }
+            if env_handle:
+                validation_payload["environment_handle"] = env_handle
             request = create_request(
                 sender=self.agent_id,
                 recipient=validator.agent_id,
                 action=ActionType.VALIDATE_EXPLOIT,
-                payload={
-                    "workflow_id": workflow_id,
-                    "cve_id": cve_id,
-                    "exploit": exploit_data,
-                    "vuln_type": vuln_type,
-                    "target_url": target_url,
-                },
+                payload=validation_payload,
                 priority=Priority.HIGH,
             )
 
@@ -1166,6 +1243,12 @@ class Orchestrator(BaseAgent):
         if last_summary:
             refinement_payload["session_summary"] = last_summary
 
+        # Forward the per-workflow environment handle so the generator's
+        # agentic runner can attach to the same Docker network as the target.
+        env_handle = state_machine.context.metadata.get("environment_handle")
+        if env_handle:
+            refinement_payload["environment_handle"] = env_handle
+
         # Compute and store dimensional score for plateau detection
         tool_history = (
             last_summary.get("tool_call_history", [])
@@ -1332,6 +1415,7 @@ class Orchestrator(BaseAgent):
                 "dimensional_scores": metadata.get("dimensional_scores", []),
                 "improvement_scores": metadata.get("improvement_scores", []),
                 "target_url": metadata.get("target_url", ""),
+                "environment_handle": metadata.get("environment_handle"),
                 "created_at": state_machine.context.created_at.isoformat(),
                 "errors": state_machine.context.errors,
                 "retry_counts": state_machine.context.retry_counts,

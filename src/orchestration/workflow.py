@@ -29,6 +29,10 @@ class WorkflowState(str, Enum):
     ANALYZING = "analyzing"
     ANALYZING_FAILED = "analyzing_failed"
 
+    # Environment provisioning (LLM-driven, per-CVE)
+    PROVISIONING_ENV = "provisioning_env"
+    PROVISIONING_ENV_FAILED = "provisioning_env_failed"
+
     # Generation
     GENERATING = "generating"
     GENERATING_FAILED = "generating_failed"
@@ -55,6 +59,8 @@ class WorkflowTransition(str, Enum):
     SCRAPE_FAILURE = "scrape_failure"
     ANALYZE_SUCCESS = "analyze_success"
     ANALYZE_FAILURE = "analyze_failure"
+    PROVISION_ENV_SUCCESS = "provision_env_success"
+    PROVISION_ENV_FAILURE = "provision_env_failure"
     GENERATE_SUCCESS = "generate_success"
     GENERATE_FAILURE = "generate_failure"
     VALIDATE_SUCCESS = "validate_success"
@@ -83,12 +89,25 @@ VALID_TRANSITIONS: dict[WorkflowState, list[tuple[WorkflowTransition, WorkflowSt
         (WorkflowTransition.CANCEL, WorkflowState.FAILED),
     ],
     WorkflowState.ANALYZING: [
-        (WorkflowTransition.ANALYZE_SUCCESS, WorkflowState.GENERATING),
+        (WorkflowTransition.ANALYZE_SUCCESS, WorkflowState.PROVISIONING_ENV),
         (WorkflowTransition.ANALYZE_FAILURE, WorkflowState.ANALYZING_FAILED),
         (WorkflowTransition.CANCEL, WorkflowState.CANCELLED),
     ],
     WorkflowState.ANALYZING_FAILED: [
         (WorkflowTransition.RETRY, WorkflowState.ANALYZING),
+        (WorkflowTransition.CANCEL, WorkflowState.FAILED),
+    ],
+    WorkflowState.PROVISIONING_ENV: [
+        (WorkflowTransition.PROVISION_ENV_SUCCESS, WorkflowState.GENERATING),
+        # Honest path: if environment can't be built, skip generation and go
+        # straight to reporting so the user learns *why* we stopped.
+        (WorkflowTransition.PROVISION_ENV_FAILURE, WorkflowState.PROVISIONING_ENV_FAILED),
+        (WorkflowTransition.CANCEL, WorkflowState.CANCELLED),
+    ],
+    WorkflowState.PROVISIONING_ENV_FAILED: [
+        (WorkflowTransition.RETRY, WorkflowState.PROVISIONING_ENV),
+        (WorkflowTransition.REPORT_SUCCESS, WorkflowState.REPORTING),
+        (WorkflowTransition.REPORT_FAILURE, WorkflowState.REPORTING_FAILED),
         (WorkflowTransition.CANCEL, WorkflowState.FAILED),
     ],
     WorkflowState.GENERATING: [
@@ -136,6 +155,7 @@ class WorkflowContext:
     # Task results
     scraping_result: Optional[dict[str, Any]] = None
     analysis_result: Optional[dict[str, Any]] = None
+    environment_result: Optional[dict[str, Any]] = None
     generation_result: Optional[dict[str, Any]] = None
     validation_result: Optional[dict[str, Any]] = None
     report_result: Optional[dict[str, Any]] = None
@@ -158,6 +178,7 @@ class WorkflowContext:
             "completed_at": self.completed_at.isoformat() if self.completed_at else None,
             "scraping_result": self.scraping_result,
             "analysis_result": self.analysis_result,
+            "environment_result": self.environment_result,
             "generation_result": self.generation_result,
             "validation_result": self.validation_result,
             "report_result": self.report_result,
@@ -178,6 +199,7 @@ class WorkflowContext:
             completed_at=datetime.fromisoformat(data["completed_at"]) if data.get("completed_at") else None,
             scraping_result=data.get("scraping_result"),
             analysis_result=data.get("analysis_result"),
+            environment_result=data.get("environment_result"),
             generation_result=data.get("generation_result"),
             validation_result=data.get("validation_result"),
             report_result=data.get("report_result"),
@@ -275,6 +297,8 @@ class WorkflowStateMachine:
             self.context.scraping_result = result
         elif transition == WorkflowTransition.ANALYZE_SUCCESS:
             self.context.analysis_result = result
+        elif transition == WorkflowTransition.PROVISION_ENV_SUCCESS:
+            self.context.environment_result = result
         elif transition == WorkflowTransition.GENERATE_SUCCESS:
             self.context.generation_result = result
         elif transition == WorkflowTransition.VALIDATE_SUCCESS:
@@ -298,6 +322,7 @@ class WorkflowStateMachine:
         state_order = [
             WorkflowState.SCRAPING,
             WorkflowState.ANALYZING,
+            WorkflowState.PROVISIONING_ENV,
             WorkflowState.GENERATING,
             WorkflowState.VALIDATING,
             WorkflowState.REPORTING,

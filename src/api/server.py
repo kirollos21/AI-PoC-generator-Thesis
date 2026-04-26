@@ -20,7 +20,6 @@ from src.monitoring.metrics import MetricsCollector
 from src.monitoring.prometheus_metrics import get_metrics, start_metrics, stop_metrics
 from src.monitoring.tracing import setup_tracing, shutdown_tracing
 from src.learning.learning_engine import LearningEngine
-from src.agents.environment_builder.cache import EnvironmentCache
 
 logger = structlog.get_logger(__name__)
 
@@ -30,7 +29,6 @@ orchestrator: Orchestrator = None
 parallel_executor: ParallelExecutor = None
 metrics_collector: MetricsCollector = None
 learning_engine: LearningEngine = None
-env_cache: EnvironmentCache = None
 
 
 @asynccontextmanager
@@ -41,7 +39,7 @@ async def lifespan(app: FastAPI):
     Handles initialization and cleanup of system components.
     """
     global orchestrator, parallel_executor, metrics_collector
-    global learning_engine, env_cache
+    global learning_engine
 
     logger.info("api_server_starting")
 
@@ -54,7 +52,6 @@ async def lifespan(app: FastAPI):
     )
     metrics_collector = MetricsCollector()
     learning_engine = LearningEngine()
-    env_cache = EnvironmentCache(max_pool_size=10)
 
     # Start parallel executor
     await parallel_executor.start()
@@ -167,7 +164,6 @@ async def health_check():
         "parallel_executor": "healthy" if parallel_executor and parallel_executor.running else "unavailable",
         "metrics_collector": "healthy" if metrics_collector else "unavailable",
         "learning_engine": "healthy" if learning_engine else "unavailable",
-        "env_cache": "healthy" if env_cache else "unavailable",
     }
 
     status = "healthy" if all(v == "healthy" for v in components.values()) else "degraded"
@@ -227,7 +223,7 @@ async def root():
 
 
 # Import and include routers
-from src.api.routes import workflows, metrics, patterns, cache
+from src.api.routes import workflows, metrics, patterns
 
 app.include_router(
     workflows.router,
@@ -245,12 +241,6 @@ app.include_router(
     patterns.router,
     prefix="/api/v1/patterns",
     tags=["patterns"],
-)
-
-app.include_router(
-    cache.router,
-    prefix="/api/v1/cache",
-    tags=["cache"],
 )
 
 

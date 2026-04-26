@@ -189,6 +189,23 @@ class GitHubScraper(BaseScraper):
             return self._normalize_rest_advisory_data(advisory, cve_id)
 
         except Exception as e:
+            # A 401/403 means we have no token or lack permissions — treat
+            # as "advisory not found" rather than a fatal error so callers
+            # that don't need auth still get None back gracefully.
+            import httpx as _httpx
+            from src.utils.exceptions import ScraperException as _ScraperEx
+            status = None
+            if isinstance(e, _httpx.HTTPStatusError):
+                status = e.response.status_code
+            elif isinstance(e, _ScraperEx):
+                status = e.details.get("status_code")
+            if status in (401, 403):
+                logger.warning(
+                    "github_rest_advisory_auth_required",
+                    cve_id=cve_id,
+                    status=status,
+                )
+                return None
             logger.exception("github_rest_advisory_scrape_failed", cve_id=cve_id, error=str(e))
             raise GitHubAPIException(
                 f"Failed to scrape GitHub advisory via REST API for {cve_id}",

@@ -124,7 +124,8 @@ class DockerSettings(BaseSettings):
     disk_limit: str = Field(default="1g", description="Disk limit per container")
 
     # Network
-    network_name: str = Field(default="poc-sandbox", description="Docker network name")
+    # Per-workflow network names are owned by the EnvironmentAgent
+    # (see EnvironmentSettings.workflow_network_prefix → poc-wf-{id}).
     network_driver: str = Field(default="bridge", description="Network driver")
 
     # Cleanup
@@ -147,9 +148,10 @@ class ValidationSettings(BaseSettings):
     fail_on_validation_error: bool = Field(default=False, description="Fail workflow if validation execution fails")
 
     # Network configuration
+    # The runner attaches to the per-workflow network published by the
+    # EnvironmentAgent on the environment_handle (workflow_network_name).
     network_mode: str = Field(default="bridge", description="Docker network mode (none, bridge, host)")
     allow_external_network: bool = Field(default=False, description="Allow external network access")
-    target_network_name: str = Field(default="poc-validation-network", description="Validation network name")
 
     # Target configuration
     default_target_url: str = Field(default="http://dvwa:80", description="Default target URL")
@@ -305,6 +307,155 @@ class AgentSettings(BaseSettings):
     langsmith_project: str = Field(default="poc-generator", description="LangSmith project name")
 
 
+class EnvironmentSettings(BaseSettings):
+    """
+    LLM-driven environment provisioning configuration.
+
+    Controls the closed-loop EnvironmentAgent that takes a CVE ID and
+    produces a ready EnvironmentHandle via strategy portfolio + repair loop.
+    """
+
+    model_config = SettingsConfigDict(
+        env_prefix="ENV_",
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    # Master switch
+    enabled: bool = Field(
+        default=True,
+        description="Enable the EnvironmentAgent (mandatory; legacy TargetManager has been removed)"
+    )
+
+    # Budget — wall-clock
+    max_wallclock_seconds: int = Field(
+        default=1800,
+        description="Hard cap on total provisioning time per CVE"
+    )
+    image_pull_timeout: int = Field(default=300, description="Per-attempt image pull timeout")
+    image_build_timeout: int = Field(default=600, description="Per-attempt image build timeout")
+    container_boot_timeout: int = Field(default=300, description="Per-attempt boot wait timeout")
+    probe_timeout: int = Field(default=120, description="Per-attempt readiness probe timeout")
+
+    # Budget — attempts
+    # 8 slots: 1 per strategy + 2 refinement rounds on the most promising one.
+    max_attempts: int = Field(default=8, description="Attempt cap across strategies")
+    max_setup_flow_continuations: int = Field(
+        default=4,
+        description="Extra attempt slots for setup_flow_in_progress continuation rounds (separate from max_attempts)"
+    )
+    plateau_window: int = Field(default=2, description="Plateau detection window (consecutive no-improvement attempts)")
+    min_progress_improvement: float = Field(
+        default=0.1,
+        description="Min progress-score delta required to avoid plateau"
+    )
+
+    # Budget — LLM calls
+    # Raised to 35 in Phase 2: source_build is LLM-heavy (1 call per synthesis
+    # attempt + diagnosis), and the broader strategy portfolio (override +
+    # vulhub + poc_import + registry_image + source_build + llm_synth) can
+    # legitimately consume more refinement rounds before giving up.
+    max_llm_calls: int = Field(default=35, description="LLM call cap per CVE provisioning session")
+    llm_temperature: float = Field(default=0.2, description="LLM temperature for intel/synth/diagnosis")
+    llm_max_tokens: int = Field(default=4096, description="Max tokens per LLM call")
+
+    # Networking
+    workflow_network_prefix: str = Field(
+        default="poc-wf",
+        description="Per-workflow network name prefix (full name: poc-wf-{workflow_id})"
+    )
+    inject_host_docker_internal: bool = Field(
+        default=True,
+        description="Inject --add-host=host.docker.internal:host-gateway for OOB/blind exploits"
+    )
+
+    # Strategy portfolio — priority order from most specific to most general.
+    # override: user compose wins when provided; vulhub: curated per-CVE compose;
+    # poc_import: adopt artifacts shipped by PoC authors; registry_image:
+    # public image + dep services; source_build: LLM-authored Dockerfile off
+    # upstream Git; llm_synth: final fallback, fully synthesized compose.
+    strategy_order: list[str] = Field(
+        default_factory=lambda: [
+            "override",
+            "vulhub",
+            "poc_import",
+            "registry_image",
+            "source_build",
+            "llm_synth",
+        ],
+        description="Strategy resolution order (first match wins unless escalated)"
+    )
+    override_compose_path: Optional[str] = Field(
+        default=None,
+        description="Manual compose file path (highest priority when set)"
+    )
+
+    # Vulhub integration
+    vulhub_root: str = Field(
+        default="vulhub",
+        description="Vulhub submodule path relative to project root"
+    )
+    vulhub_index_file: str = Field(
+        default="environments.toml",
+        description="Vulhub CVE index filename"
+    )
+
+    # Caching
+    intel_cache_ttl_seconds: int = Field(
+        default=604800,
+        description="Intel cache TTL (7 days default — component info rarely changes)"
+    )
+    strategy_cache_ttl_seconds: int = Field(
+        default=86400,
+        description="Redis strategy resolution cache TTL"
+    )
+    enable_artifact_cache: bool = Field(
+        default=True,
+        description="docker commit successful post-setup state for reuse"
+    )
+
+    # Labels (for reaper + ownership)
+    label_workflow: str = Field(
+        default="poc-generator.workflow",
+        description="Docker label key: owning workflow ID"
+    )
+    label_cve: str = Field(
+        default="poc-generator.cve",
+        description="Docker label key: CVE ID"
+    )
+    label_component: str = Field(
+        default="poc-generator.component",
+        description="Docker label key: poc-generator component name"
+    )
+
+    # Setup-flow (post-boot install wizards, db seeds, module installs)
+    enable_setup_flow: bool = Field(
+        default=True,
+        description="Run the LLM-generated setup flow between compose-up and probe"
+    )
+    setup_flow_timeout_seconds: float = Field(
+        default=600.0,
+        description="Per-attempt wall-clock cap for the whole setup flow"
+    )
+    setup_flow_max_refinements: int = Field(
+        default=5,
+        ge=0,
+        description=(
+            "Max number of LLM refinement rounds inside one provisioning "
+            "attempt when the setup flow fails. Exit sooner on plateau."
+        ),
+    )
+    setup_flow_plateau_window: int = Field(
+        default=3,
+        ge=2,
+        description=(
+            "Stop refining the setup flow when this many consecutive "
+            "refinements fail at the same step (same kind + index)."
+        ),
+    )
+
+
 class LoggingSettings(BaseSettings):
     """Logging configuration."""
 
@@ -362,6 +513,7 @@ class Settings(BaseSettings):
     scraper: ScraperSettings = Field(default_factory=ScraperSettings)
     analyzer: AnalyzerSettings = Field(default_factory=AnalyzerSettings)
     agent: AgentSettings = Field(default_factory=AgentSettings)
+    env_provisioning: EnvironmentSettings = Field(default_factory=EnvironmentSettings)
     logging: LoggingSettings = Field(default_factory=LoggingSettings)
 
     def __init__(self, **kwargs):

@@ -213,7 +213,10 @@ class ReportingAgent(BaseAgent):
         total_iterations = workflow_data.get("refinement_iteration", 0)
 
         # Determine overall outcome for the report framing
-        outcome = self._determine_outcome(validated, validation, session_summary)
+        outcome = self._determine_outcome(
+            validated, validation, session_summary,
+            environment_handle=workflow_data.get("environment_handle"),
+        )
 
         sections = []
 
@@ -260,19 +263,26 @@ class ReportingAgent(BaseAgent):
         sections.append("## 5. Exploit Artifact\n")
         sections.append(self._build_exploit_artifact_section(exploit))
 
-        # ── 6. Validation Evidence ──
+        # ── 6. Environment Provisioning ──
+        env_section = self._build_environment_section(workflow_data)
+        if env_section:
+            sections.append("---\n")
+            sections.append("## 6. Environment Provisioning\n")
+            sections.append(env_section)
+
+        # ── 7. Validation Evidence ──
         sections.append("---\n")
-        sections.append("## 6. Validation Evidence\n")
+        sections.append("## 7. Validation Evidence\n")
         sections.append(self._build_validation_section(validation, outcome))
 
-        # ── 7. Remediation Guidance ──
+        # ── 8. Remediation Guidance ──
         sections.append("---\n")
-        sections.append("## 7. Remediation Guidance\n")
+        sections.append("## 8. Remediation Guidance\n")
         sections.append(self._generate_remediation_guidance(workflow_data))
 
-        # ── 8. References ──
+        # ── 9. References ──
         sections.append("---\n")
-        sections.append("## 8. References\n")
+        sections.append("## 9. References\n")
         sections.append(self._format_references(vuln_data.get("references", [])))
 
         # ── Footer ──
@@ -295,7 +305,19 @@ class ReportingAgent(BaseAgent):
 
     def _determine_outcome(
         self, validated: bool, validation: dict, session_summary: dict,
+        environment_handle: Optional[dict] = None,
     ) -> dict:
+        # Environment provisioning failure precedes every other consideration:
+        # if we never stood up a vulnerable target, no exploit can be graded.
+        if environment_handle and str(environment_handle.get("status", "")).lower() not in ("ready", ""):
+            return {
+                "label": "NO TARGET - Environment Provisioning Failed",
+                "severity": "info",
+                "exploited": False,
+                "partial": False,
+                "env_failed": True,
+            }
+
         if validated:
             return {
                 "label": "EXPLOITED - Vulnerability Confirmed",
@@ -358,8 +380,23 @@ class ReportingAgent(BaseAgent):
 
         parts = []
 
+        handle = workflow_data.get("environment_handle") or {}
+        env_failed = (
+            bool(handle)
+            and str(handle.get("status", "")).lower() not in ("ready", "")
+        )
+
         # One-paragraph summary
-        if validated:
+        if env_failed:
+            parts.append(
+                f"**Environment provisioning failed** for "
+                f"**{cve_id_or(vuln_data)}** ({vuln_type}), rated **{severity}** "
+                f"(CVSS {cvss}). No exploit was validated because the provisioner "
+                f"could not stand up a vulnerable target within the configured "
+                f"budget. This is distinct from an exploit that was developed and "
+                f"failed — see Section 6 for strategies attempted and diagnostics."
+            )
+        elif validated:
             parts.append(
                 f"A working proof-of-concept exploit was developed and validated for "
                 f"**{cve_id_or(vuln_data)}** ({vuln_type}), rated **{severity}** "
@@ -805,7 +842,162 @@ class ReportingAgent(BaseAgent):
         return "\n".join(parts)
 
     # ------------------------------------------------------------------
-    # 6. Validation Evidence
+    # 6. Environment Provisioning
+    # ------------------------------------------------------------------
+
+    def _build_environment_section(self, workflow_data: dict) -> str:
+        """
+        Describe how the vulnerable target was provisioned (or why it failed).
+
+        When provisioning succeeded, document the strategy used, the readiness
+        proof, and the endpoints the exploit targeted. When it failed, surface
+        honest diagnostics — attempts tried, error types, root-cause hypothesis,
+        and a candidate compose excerpt the user can inspect manually.
+        """
+        handle = workflow_data.get("environment_handle")
+        if not handle:
+            return ""
+
+        status = str(handle.get("status", "")).lower()
+        strategy = handle.get("strategy_used") or "(unknown)"
+        attempts = handle.get("attempts_made", 0)
+        wallclock = handle.get("wallclock_seconds", 0.0)
+        llm_calls = handle.get("llm_calls_made", 0)
+
+        parts = [
+            "| Field | Value |",
+            "|---|---|",
+            f"| **Status** | `{status or 'unknown'}` |",
+            f"| **Strategy used** | `{strategy}` |",
+            f"| **Attempts made** | {attempts} |",
+            f"| **LLM calls** | {llm_calls} |",
+            f"| **Wallclock** | {wallclock}s |",
+        ]
+        if handle.get("target_url_internal"):
+            parts.append(f"| **Internal URL (runner)** | `{handle['target_url_internal']}` |")
+        if handle.get("target_url_external"):
+            parts.append(f"| **External URL (host)** | `{handle['target_url_external']}` |")
+        if handle.get("workflow_network_name"):
+            parts.append(f"| **Workflow network** | `{handle['workflow_network_name']}` |")
+        parts.append("")
+
+        if status == "ready":
+            parts.append("### Readiness Proof\n")
+            proof = handle.get("readiness_proof") or {}
+            if proof:
+                parts.append(f"- reachability_ok: `{proof.get('reachability_ok')}`")
+                parts.append(f"- version_ok: `{proof.get('version_ok')}`")
+                parts.append(
+                    f"- version_match_required: `{proof.get('version_match_required')}`, "
+                    f"version_match_satisfied: `{proof.get('version_match_satisfied')}`"
+                )
+                parts.append(f"- surface_ok: `{proof.get('surface_ok')}`")
+                parts.append(f"- surface_status_code: `{proof.get('surface_status_code')}`")
+                if proof.get("version_observed"):
+                    parts.append(
+                        f"- version_observed (first 200 chars): "
+                        f"`{str(proof['version_observed'])[:200]}`"
+                    )
+                excerpt = str(proof.get("raw_response_excerpt") or "")[:500]
+                if excerpt:
+                    parts.append("\n```\n" + excerpt + "\n```")
+            else:
+                parts.append("*No structured readiness proof captured.*")
+            setup = handle.get("setup_hints") or []
+            if setup:
+                parts.append("\n### Source description\n")
+                for s in setup:
+                    parts.append(f"- {s}")
+            setup_flow_md = _render_setup_flow_section(handle)
+            if setup_flow_md:
+                parts.append("")
+                parts.append(setup_flow_md)
+            parts.append("")
+            return "\n".join(parts)
+
+        # Failure path — honest diagnostics
+        diag = handle.get("diagnostics") or {}
+        parts.append(
+            "> **Environment provisioning did not succeed.** "
+            "The report below distinguishes this from an exploit that was developed "
+            "but failed — no exploit could be validated because we could not stand up "
+            "a vulnerable target within the budget.\n"
+        )
+        parts.append("### Diagnostics\n")
+        if diag.get("reason"):
+            parts.append(f"- **Stop reason**: `{diag['reason']}`")
+        if diag.get("strategies_tried"):
+            parts.append(
+                f"- **Strategies tried**: {', '.join(f'`{s}`' for s in diag['strategies_tried'])}"
+            )
+        if diag.get("final_failure_type"):
+            parts.append(f"- **Final failure type**: `{diag['final_failure_type']}`")
+        if diag.get("final_error_summary"):
+            parts.append(f"- **Final error**: {diag['final_error_summary']}")
+        if diag.get("final_root_cause"):
+            parts.append(f"- **Root-cause hypothesis**: {diag['final_root_cause']}")
+        refinements = diag.get("final_suggested_refinements") or []
+        if refinements:
+            parts.append("\n### Suggested manual fixes\n")
+            for s in refinements:
+                parts.append(f"- {s}")
+
+        setup_flow_md = _render_setup_flow_section(handle)
+        if setup_flow_md:
+            parts.append("")
+            parts.append(setup_flow_md)
+
+        history = handle.get("attempt_history") or []
+        if history:
+            parts.append(f"\n### Attempt history ({len(history)})\n")
+            for i, att in enumerate(history, 1):
+                parts.append(
+                    f"**Attempt {i}** — strategy=`{att.get('strategy')}`, "
+                    f"progress=`{att.get('progress_score')}`, "
+                    f"hard_success=`{att.get('hard_success')}`, "
+                    f"probe_success=`{att.get('probe_success')}`"
+                )
+                if att.get("probe_error"):
+                    parts.append(f"  - probe_error: `{att['probe_error']}`")
+                stderr_tail = (att.get("hard_stderr_tail") or "").strip()
+                if stderr_tail:
+                    parts.append("  - stderr tail:")
+                    parts.append("    ```")
+                    for line in stderr_tail.splitlines()[-6:]:
+                        parts.append(f"    {line}")
+                    parts.append("    ```")
+                # Setup-flow per-attempt fields (show only when relevant)
+                if (
+                    att.get("setup_flow_ran")
+                    or att.get("setup_flow_skip_reason")
+                    or att.get("setup_flow_error")
+                ):
+                    parts.append(
+                        f"  - setup_flow: ran=`{att.get('setup_flow_ran')}`, "
+                        f"completed=`{att.get('setup_flow_completed')}`, "
+                        f"refinements=`{att.get('setup_flow_refinements', 0)}`"
+                    )
+                    if att.get("setup_flow_skip_reason"):
+                        parts.append(
+                            f"    - skip_reason: `{att['setup_flow_skip_reason']}`"
+                        )
+                    if att.get("setup_flow_error"):
+                        parts.append(
+                            f"    - error: {str(att['setup_flow_error'])[:200]}"
+                        )
+
+        compose_excerpt = (diag.get("last_compose_excerpt") or "").strip()
+        if compose_excerpt:
+            parts.append("\n### Last compose attempted (excerpt)\n")
+            parts.append("```yaml")
+            parts.append(compose_excerpt[:2000])
+            parts.append("```")
+
+        parts.append("")
+        return "\n".join(parts)
+
+    # ------------------------------------------------------------------
+    # 7. Validation Evidence
     # ------------------------------------------------------------------
 
     def _build_validation_section(self, validation: dict, outcome: dict) -> str:
@@ -1223,3 +1415,85 @@ def _vuln_type_guidance(vuln_type: str) -> str:
         if key in vuln_type:
             return guidance
     return ""
+
+
+def _render_setup_flow_section(handle: dict) -> str:
+    """Render a ``### Setup Flow`` subsection when any attempt ran or
+    skipped a setup flow, else ``""``.
+
+    Success path summarizes the final flow + refinement trajectory and
+    lists captured credential keys (values masked). Failure path shows
+    the final flow's steps with errors plus the round-by-round
+    trajectory so the reader can tell "stuck" from "converging".
+    """
+    history = handle.get("attempt_history") or []
+    creds = handle.get("credentials") or {}
+    relevant = [
+        att
+        for att in history
+        if att.get("setup_flow_ran")
+        or att.get("setup_flow_skip_reason")
+        or att.get("setup_flow_error")
+        or (att.get("setup_flow_refinements") or 0) > 0
+    ]
+    if not relevant and not creds:
+        return ""
+
+    out: list[str] = ["### Setup Flow\n"]
+
+    last = relevant[-1] if relevant else None
+    if last:
+        ran = last.get("setup_flow_ran")
+        completed = last.get("setup_flow_completed")
+        refinements = last.get("setup_flow_refinements", 0)
+        steps = last.get("setup_flow_steps") or []
+        total = len(steps)
+        completed_steps = sum(
+            1 for s in steps if (s.get("status") or "").lower() == "success"
+        )
+
+        out.append(
+            f"- ran=`{ran}`, completed=`{completed}`, "
+            f"refinements=`{refinements}`, steps=`{completed_steps}/{total}`"
+        )
+        if last.get("setup_flow_skip_reason"):
+            out.append(f"- skip_reason: `{last['setup_flow_skip_reason']}`")
+        if not completed and last.get("setup_flow_error"):
+            out.append(f"- error: {str(last['setup_flow_error'])[:240]}")
+
+        # Per-step failure detail on the failure path.
+        if not completed and steps:
+            out.append("\n**Steps (last attempt):**\n")
+            for s in steps:
+                status = s.get("status") or ""
+                line = (
+                    f"- [{s.get('index')}] {s.get('kind')} — `{status}`"
+                    + (f" — {s.get('label')}" if s.get("label") else "")
+                )
+                out.append(line)
+                if s.get("error_message"):
+                    out.append(f"    - error: {str(s['error_message'])[:200]}")
+                excerpt = s.get("http_response_excerpt") or s.get("exec_stderr_excerpt")
+                if excerpt:
+                    out.append(f"    - excerpt: `{str(excerpt)[:200]}`")
+
+        flow_history = last.get("setup_flow_flow_history") or []
+        if flow_history:
+            traj_bits: list[str] = []
+            for i, round_summary in enumerate(flow_history, 1):
+                if round_summary.get("completed"):
+                    traj_bits.append(f"#{i} completed")
+                else:
+                    idx = round_summary.get("failed_step_index")
+                    kind = round_summary.get("failed_step_kind") or "?"
+                    traj_bits.append(f"#{i} stuck at step {idx} ({kind})")
+            out.append(
+                "\n- refinement trajectory: " + ", ".join(traj_bits)
+            )
+
+    if creds:
+        out.append("\n**Captured credentials (values masked):**\n")
+        for k in sorted(creds.keys()):
+            out.append(f"- `{k}`: `***`")
+
+    return "\n".join(out)

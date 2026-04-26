@@ -30,7 +30,8 @@ from src.agents.analyzer_agent import AnalyzerAgent
 from src.agents.generator_agent import GeneratorAgent
 from src.agents.validator_agent import ValidatorAgent
 from src.agents.reporting_agent import ReportingAgent
-from src.agents.target_manager import TargetManager
+from src.agents.environment.agent import EnvironmentAgent
+from src.config.settings import settings as app_settings
 from src.agents.exploit_wrapper import ExploitWrapper
 from src.communication.redis_client import RedisClient
 from src.communication.message_broker import MessageBroker
@@ -82,7 +83,7 @@ class AutonomousPipeline:
         self.validator = None
         self.reporter = None
         self.database = None
-        self.target_manager = None
+        self.environment_agent = None
 
         self.logger = logger.bind(component="autonomous_pipeline")
 
@@ -175,10 +176,17 @@ class AutonomousPipeline:
             await self.reporter.start()
             self.logger.info("reporter_initialized")
 
-            # Initialize target manager
-            self.target_manager = TargetManager()
-            await self.target_manager.ensure_network()
-            self.logger.info("target_manager_initialized")
+            # Initialize environment agent (LLM-driven per-CVE provisioner)
+            if app_settings.env_provisioning.enabled:
+                self.environment_agent = EnvironmentAgent(
+                    agent_id="environment-autonomous",
+                    redis_client=self.redis_client,
+                    agent_registry=self.agent_registry,
+                )
+                await self.environment_agent.start()
+                self.logger.info("environment_agent_initialized")
+            else:
+                self.logger.info("environment_agent_disabled_by_settings")
 
             # Wait for all agents to complete initialization
             await asyncio.sleep(1)
@@ -220,9 +228,8 @@ class AutonomousPipeline:
             if self.reporter:
                 await self.reporter.stop()
 
-            # Cleanup targets
-            if self.target_manager:
-                await self.target_manager.cleanup_all()
+            if self.environment_agent:
+                await self.environment_agent.stop()
 
             if self.message_broker:
                 await self.message_broker.stop()

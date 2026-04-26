@@ -173,7 +173,6 @@ class AutomatedTester:
         await self.test_docker()
         await self.test_database()
         await self.test_redis()
-        await self.test_templates()
         await self.test_utilities()
 
         # Generate report
@@ -199,9 +198,7 @@ class AutomatedTester:
             ("Generator Agent", "from src.agents.generator_agent import GeneratorAgent"),
             ("Validator Agent", "from src.agents.validator_agent import ValidatorAgent"),
             ("Reporting Agent", "from src.agents.reporting_agent import ReportingAgent"),
-            ("Environment Builder", "from src.agents.environment_builder.builder import EnvironmentBuilder"),
-            ("Environment Cache", "from src.agents.environment_builder.cache import EnvironmentCache"),
-            ("SQLi Template", "from src.agents.environment_builder.templates.sqli_template import get_template"),
+            ("Environment Provisioner", "from src.agents.environment.provisioner import EnvironmentProvisioner"),
             ("Prometheus Metrics", "from src.monitoring.prometheus_metrics import PrometheusMetrics"),
         ]
 
@@ -440,46 +437,6 @@ class AutomatedTester:
             msg += "Is Redis running? Try: docker-compose up -d"
             self.report.add_result(category, "Redis Connection", "FAIL", msg, duration)
             print(f"  ❌ Redis Connection: {e}")
-
-    async def test_templates(self):
-        """Test exploit templates"""
-        category = "Exploit Templates"
-        print(f"\n{category}...")
-
-        templates = [
-            ("SQLi Template", "from src.agents.environment_builder.templates.sqli_template import get_template as get_sqli_template", "get_sqli_template"),
-            ("XSS Template", "from src.agents.environment_builder.templates.xss_template import get_template as get_xss_template", "get_xss_template"),
-            ("RCE Template", "from src.agents.environment_builder.templates.rce_template import get_template as get_rce_template", "get_rce_template"),
-        ]
-
-        for test_name, import_stmt, func_name in templates:
-            start = time.time()
-            try:
-                # Import the template function
-                exec(import_stmt)
-                template_func = eval(func_name)
-                template = template_func()
-
-                duration = time.time() - start
-
-                msg = f"Template Name: {template.name}\n"
-                msg += f"Containers: {len(template.containers)}"
-
-                self.report.add_result(
-                    category, f"Load {test_name}", "PASS", msg, duration
-                )
-                print(f"  ✅ Load {test_name}")
-
-            except Exception as e:
-                duration = time.time() - start
-                self.report.add_result(
-                    category,
-                    f"Load {test_name}",
-                    "FAIL",
-                    f"Error: {str(e)}\n{traceback.format_exc()}",
-                    duration,
-                )
-                print(f"  ❌ Load {test_name}: {e}")
 
     async def test_utilities(self):
         """Test utility functions"""

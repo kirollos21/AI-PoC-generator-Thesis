@@ -12,7 +12,7 @@ from urllib.parse import urlparse
 from src.utils.exceptions import CVEValidationException, InputValidationException
 
 # Regex patterns
-CVE_PATTERN: Pattern[str] = re.compile(r"^CVE-\d{4}-\d{4,}$", re.IGNORECASE)
+CVE_PATTERN: Pattern[str] = re.compile(r"^CVE-\d{4}-[A-Z0-9][A-Z0-9-]*$", re.IGNORECASE)
 GITHUB_REPO_PATTERN: Pattern[str] = re.compile(
     r"^https?://github\.com/[\w\-\.]+/[\w\-\.]+/?$",
     re.IGNORECASE,
@@ -45,12 +45,12 @@ def validate_cve_id(cve_id: str) -> str:
             details={"input": cve_id, "expected_format": "CVE-YYYY-NNNNN"},
         )
 
-    # Extract and validate year
+    # Extract and validate year (allow future/test years up to 9999)
     year_str = cve_id.split("-")[1]
     year = int(year_str)
-    if year < 1999 or year > 2030:
+    if year < 1999:
         raise CVEValidationException(
-            "CVE year out of valid range (1999-2030)",
+            "CVE year out of valid range (must be >= 1999)",
             details={"input": cve_id, "year": year},
         )
 

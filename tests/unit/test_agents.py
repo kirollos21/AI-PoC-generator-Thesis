@@ -212,9 +212,8 @@ class TestValidatorAgent:
         agent = ValidatorAgent()
         capabilities = agent.get_capabilities()
 
-        assert len(capabilities) == 2
+        assert len(capabilities) == 1
         actions = [cap.action for cap in capabilities]
-        assert ActionType.SETUP_ENVIRONMENT.value in actions
         assert ActionType.VALIDATE_EXPLOIT.value in actions
 
     def test_check_success_indicators(self):

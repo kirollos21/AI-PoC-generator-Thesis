@@ -127,7 +127,7 @@ class TestNVDScraper:
         """Test successful CVE scraping."""
         # Mock the HTTP response
         mock_response = AsyncMock()
-        mock_response.json.return_value = mock_nvd_response
+        mock_response.json = MagicMock(return_value=mock_nvd_response)
         mock_response.status_code = 200
         mock_get.return_value = mock_response
 
@@ -189,7 +189,7 @@ class TestGitHubScraper:
     async def test_scrape_advisory_by_cve_success(self, mock_post, mock_github_advisory):
         """Test successful advisory scraping."""
         mock_response = AsyncMock()
-        mock_response.json.return_value = mock_github_advisory
+        mock_response.json = MagicMock(return_value=mock_github_advisory)
         mock_response.status_code = 200
         mock_post.return_value = mock_response
 
@@ -204,13 +204,13 @@ class TestGitHubScraper:
     async def test_scrape_advisory_not_found(self, mock_post):
         """Test scraping advisory that doesn't exist."""
         mock_response = AsyncMock()
-        mock_response.json.return_value = {
+        mock_response.json = MagicMock(return_value={
             "data": {
                 "securityAdvisories": {
                     "nodes": []
                 }
             }
-        }
+        })
         mock_response.status_code = 200
         mock_post.return_value = mock_response
 

@@ -95,16 +95,6 @@ class ValidatorAgent(BaseAgent):
         """Return validator capabilities."""
         return [
             AgentCapability(
-                action=ActionType.SETUP_ENVIRONMENT.value,
-                description="Setup Docker environment for exploit testing",
-                parameters={
-                    "cve_id": "string (required)",
-                    "vuln_type": "string (required)",
-                    "image": "string (optional)",
-                },
-                timeout=600,
-            ),
-            AgentCapability(
                 action=ActionType.VALIDATE_EXPLOIT.value,
                 description="Execute and validate exploit in isolated environment",
                 parameters={
@@ -181,9 +171,7 @@ class ValidatorAgent(BaseAgent):
     async def handle_message(self, message: RequestMessage) -> Optional[ResponseMessage]:
         """Handle incoming validation requests."""
         try:
-            if message.action == ActionType.SETUP_ENVIRONMENT:
-                return await self._handle_setup_environment(message)
-            elif message.action == ActionType.VALIDATE_EXPLOIT:
+            if message.action == ActionType.VALIDATE_EXPLOIT:
                 return await self._handle_validate_exploit(message)
             else:
                 self.logger.warning("unknown_action", action=message.action)
@@ -205,69 +193,6 @@ class ValidatorAgent(BaseAgent):
                 error={"message": str(e), "type": type(e).__name__},
             )
 
-    async def _handle_setup_environment(self, message: RequestMessage) -> ResponseMessage:
-        """Handle environment setup request."""
-        cve_id = message.payload.get("cve_id")
-        vuln_type = message.payload.get("vuln_type", "generic")
-        image = message.payload.get("image")
-
-        if not cve_id:
-            raise ValidationException("cve_id is required")
-
-        self.logger.info("setting_up_environment", cve_id=cve_id, vuln_type=vuln_type)
-
-        try:
-            # Determine appropriate Docker image
-            if not image:
-                image = self._get_default_image(vuln_type)
-
-            # Pull image if not exists
-            try:
-                self.docker_client.images.get(image)
-            except docker.errors.ImageNotFound:
-                self.logger.info("pulling_image", image=image)
-                self.docker_client.images.pull(image)
-
-            # Create container
-            container = self.docker_client.containers.create(
-                image,
-                command="sleep infinity",  # Keep alive
-                detach=True,
-                labels={
-                    "poc-generator.agent": self.agent_id,
-                    "poc-generator.cve": cve_id,
-                },
-                network_mode="none",  # Isolated network
-                mem_limit="512m",  # Memory limit
-                cpu_quota=50000,  # CPU limit (50%)
-            )
-
-            container.start()
-
-            self.logger.info(
-                "environment_created",
-                cve_id=cve_id,
-                container_id=container.short_id,
-            )
-
-            return message.create_response(
-                self.agent_id,
-                {
-                    "cve_id": cve_id,
-                    "environment_id": container.id,
-                    "image": image,
-                    "status": "ready",
-                },
-            )
-
-        except Exception as e:
-            self.logger.error("environment_setup_failed", error=str(e))
-            return message.create_response(
-                self.agent_id,
-                {"cve_id": cve_id},
-                error={"message": str(e), "type": type(e).__name__},
-            )
-
     async def _handle_validate_exploit(self, message: RequestMessage) -> ResponseMessage:
         """Handle exploit validation request."""
         cve_id = message.payload.get("cve_id")
@@ -277,6 +202,14 @@ class ValidatorAgent(BaseAgent):
         raw_vuln_type = message.payload.get("vuln_type", "default")
         vuln_type = self._normalize_vuln_type(raw_vuln_type)
 
+        # Environment handle from EnvironmentAgent — single source of truth for
+        # network name and target URL. When present, runner joins the workflow
+        # network and uses the internal DNS name instead of localhost.
+        env_handle = message.payload.get("environment_handle") or {}
+        handle_network = env_handle.get("workflow_network_name")
+        handle_target_internal = env_handle.get("target_url_internal")
+        handle_callback_host = env_handle.get("callback_host")
+
         if not cve_id or not exploit:
             raise ValidationException("cve_id and exploit are required")
 
@@ -284,9 +217,14 @@ class ValidatorAgent(BaseAgent):
         # and as a top-level payload key.  If ExploitWrapper failed or was unavailable the
         # exploit dict may not have it — ensure it is always set before validation.
         payload_target_url = message.payload.get("target_url")
-        if payload_target_url and not exploit.get("target_url"):
+        # Env-handle internal URL takes precedence: it is what the runner can actually reach.
+        effective_target_url = handle_target_internal or payload_target_url
+        if effective_target_url and exploit.get("target_url") != effective_target_url:
             exploit = dict(exploit)           # don't mutate the caller's dict
-            exploit["target_url"] = payload_target_url
+            exploit["target_url"] = effective_target_url
+        if handle_callback_host and not exploit.get("callback_host"):
+            exploit = dict(exploit)
+            exploit["callback_host"] = handle_callback_host
 
         self.logger.info(
             "validating_exploit",
@@ -314,9 +252,15 @@ class ValidatorAgent(BaseAgent):
                 except docker.errors.NotFound:
                     self.logger.warning("container_not_found", environment_id=environment_id)
                     # Create new one
-                    container = await self._create_default_container(cve_id, vuln_type)
+                    container = await self._create_default_container(
+                        cve_id, vuln_type, workflow_network=handle_network,
+                        callback_host=handle_callback_host,
+                    )
             else:
-                container = await self._create_default_container(cve_id, vuln_type)
+                container = await self._create_default_container(
+                    cve_id, vuln_type, workflow_network=handle_network,
+                    callback_host=handle_callback_host,
+                )
 
             # Execute exploit
             validation_result = await self._execute_exploit(
@@ -388,21 +332,25 @@ class ValidatorAgent(BaseAgent):
                 error={"message": str(e), "type": type(e).__name__},
             )
 
-    async def _create_default_container(self, cve_id: str, vuln_type: str = "default"):
-        """Create validation container with configurable network mode."""
-        # Always use Python runtime for the exploit-runner container.
-        # Vulnerable targets are deployed separately by TargetManager.
+    async def _create_default_container(
+        self,
+        cve_id: str,
+        vuln_type: str = "default",
+        workflow_network: Optional[str] = None,
+        callback_host: Optional[str] = None,
+    ):
+        """
+        Create the exploit runner container attached to the EnvironmentAgent's
+        workflow network so service-name DNS resolves the target.
+        """
+        if not workflow_network:
+            raise ValidationException(
+                "workflow_network is required; EnvironmentAgent must provide "
+                "an EnvironmentHandle before validation"
+            )
+
         image = "python:3.11-slim"
 
-        # Get network mode from config
-        network_mode = self.validation_settings.network_mode
-
-        # Create validation network if using bridge
-        network = None
-        if network_mode == "bridge":
-            network = await self._ensure_validation_network()
-
-        # Build container parameters
         container_params = {
             "image": image,
             "command": "sleep infinity",
@@ -413,45 +361,26 @@ class ValidatorAgent(BaseAgent):
             },
             "mem_limit": self.settings.docker.memory_limit,
             "cpu_quota": 50000,
+            "network": workflow_network,
         }
-
-        # Add network configuration
-        if network_mode == "bridge" and network:
-            container_params["network"] = network
-        elif network_mode in ["none", "host"]:
-            container_params["network_mode"] = network_mode
+        if callback_host:
+            container_params["extra_hosts"] = {
+                "host.docker.internal": "host-gateway"
+            }
 
         container = self.docker_client.containers.run(**container_params)
 
-        # Wait for container to be ready
         await asyncio.sleep(1)
 
         self.logger.info(
             "container_created",
             container_id=container.short_id,
             image=image,
-            network_mode=network_mode,
+            network_mode=f"bridge:{workflow_network}",
             vuln_type=vuln_type,
         )
 
         return container
-
-    async def _ensure_validation_network(self):
-        """Ensure validation network exists."""
-        network_name = self.validation_settings.target_network_name
-
-        try:
-            network = self.docker_client.networks.get(network_name)
-            self.logger.debug("validation_network_exists", network=network_name)
-            return network.name
-        except docker.errors.NotFound:
-            self.logger.info("creating_validation_network", network=network_name)
-            network = self.docker_client.networks.create(
-                network_name,
-                driver="bridge",
-                check_duplicate=True,
-            )
-            return network.name
 
     async def _execute_exploit(
         self,
