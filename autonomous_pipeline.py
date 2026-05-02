@@ -71,6 +71,7 @@ class AutonomousPipeline:
         self.skip_validation = skip_validation
         self.target_url = target_url
         self.github_token = github_token
+        self.current_workflow_id: str | None = None  # set once run() starts
 
         # Components
         self.redis_client = None
@@ -333,7 +334,7 @@ class AutonomousPipeline:
 
         return health
 
-    async def run(self, cve_id: str, timeout: int = 600) -> dict:
+    async def run(self, cve_id: str, timeout: int = 600, gui_run_id: str = None) -> dict:
         """
         Run the autonomous pipeline for a CVE.
 
@@ -372,13 +373,23 @@ class AutonomousPipeline:
                 # If mandatory validation, fail early
                 from src.config.settings import settings
                 if settings.validation.mandatory_validation:
-                    print("Validation is mandatory. Exiting.\n")
-                    import sys
-                    sys.exit(1)
+                    issues_str = "; ".join(health["issues"])
+                    raise RuntimeError(
+                        f"Validation system unavailable ({issues_str}). "
+                        "Ensure Docker is running, or set skip_validation=True."
+                    )
 
         try:
             # Start workflow
             from src.communication.protocol import create_request, ActionType, Priority
+
+            metadata: dict = {
+                "target_url": self.target_url,
+                "autonomous": True,
+                "start_time": start_time.isoformat(),
+            }
+            if gui_run_id:
+                metadata["gui_run_id"] = gui_run_id
 
             start_request = create_request(
                 sender="autonomous_pipeline",
@@ -386,11 +397,7 @@ class AutonomousPipeline:
                 action=ActionType.START_WORKFLOW,
                 payload={
                     "cve_id": cve_id,
-                    "metadata": {
-                        "target_url": self.target_url,
-                        "autonomous": True,
-                        "start_time": start_time.isoformat(),
-                    },
+                    "metadata": metadata,
                 },
                 priority=Priority.HIGH,
             )
@@ -401,6 +408,7 @@ class AutonomousPipeline:
                 raise Exception(f"Workflow start failed: {response.error}")
 
             workflow_id = response.payload.get("workflow_id")
+            self.current_workflow_id = workflow_id  # exposed for run_manager
 
             self.logger.info(
                 "workflow_started",

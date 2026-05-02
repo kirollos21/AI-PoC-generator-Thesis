@@ -5,8 +5,21 @@ The orchestrator is the hub in the hub-and-spoke communication model,
 coordinating all other agents and managing workflow execution.
 """
 
+import asyncio
 import uuid
+from datetime import datetime, timezone
 from typing import Any, Optional
+
+
+def _flatten_refs(refs: Any) -> list:
+    """Normalise NVD's categorised reference dict or a plain list into a flat URL list."""
+    if not refs:
+        return []
+    if isinstance(refs, list):
+        return refs
+    if isinstance(refs, dict):
+        return [url for urls in refs.values() for url in (urls if isinstance(urls, list) else [urls])]
+    return []
 
 import structlog
 
@@ -42,6 +55,12 @@ except ImportError:
 
 logger = structlog.get_logger()
 
+# Lazy import so the GUI module is optional (CLI runs don't need it).
+try:
+    from src.gui.event_bus import event_bus as _gui_event_bus
+except Exception:
+    _gui_event_bus = None
+
 
 class Orchestrator(BaseAgent):
     """
@@ -73,6 +92,7 @@ class Orchestrator(BaseAgent):
             agent_registry=agent_registry,
         )
         self._active_workflows: dict[str, WorkflowStateMachine] = {}
+        self._phase_watchdogs: dict[str, asyncio.Task] = {}  # workflow_id -> active watchdog
 
         self.logger = logger.bind(
             component="orchestrator",
@@ -85,6 +105,138 @@ class Orchestrator(BaseAgent):
 
         # Note: Analysis and generation are delegated to AnalyzerAgent and GeneratorAgent.
         # Environment provisioning is delegated to EnvironmentAgent (replaces TargetManager).
+
+    async def _emit_gui_event(
+        self,
+        state_machine: "WorkflowStateMachine",
+        event_type: str,
+        **kwargs: Any,
+    ) -> None:
+        """Publish a structured event to the GUI event bus (no-op for CLI runs)."""
+        if _gui_event_bus is None:
+            return
+        run_id = state_machine.context.metadata.get("gui_run_id")
+        if not run_id:
+            return
+        try:
+            event = {
+                "type": event_type,
+                "run_id": run_id,
+                "workflow_id": state_machine.context.workflow_id,
+                "cve_id": state_machine.context.cve_id,
+                "workflow_state": state_machine.context.state.value,
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                **kwargs,
+            }
+            await _gui_event_bus.publish(run_id, event)
+        except Exception:
+            pass  # Never fail the pipeline for GUI events
+
+    async def _schedule_phase_watchdog(
+        self,
+        state_machine: "WorkflowStateMachine",
+        phase: str,
+        timeout_secs: int,
+    ) -> None:
+        """Start (or replace) a watchdog for a workflow phase.
+        If the phase has not advanced within `timeout_secs`, the watchdog
+        transitions the workflow to a failure state and starts reporting.
+        """
+        workflow_id = state_machine.context.workflow_id
+        old = self._phase_watchdogs.pop(workflow_id, None)
+        # Never cancel the task that is currently running — this method can be
+        # called from within a watchdog task (e.g. watchdog fires → _start_reporting
+        # → _schedule_phase_watchdog), and self-cancellation would interrupt the
+        # call mid-execution at the next await point.
+        if old and not old.done() and old is not asyncio.current_task():
+            old.cancel()
+        task = asyncio.create_task(
+            self._phase_watchdog_task(workflow_id, phase, timeout_secs)
+        )
+        self._phase_watchdogs[workflow_id] = task
+
+    def _cancel_phase_watchdog(self, workflow_id: str) -> None:
+        """Cancel any running watchdog for this workflow (call on phase success)."""
+        task = self._phase_watchdogs.pop(workflow_id, None)
+        if task and not task.done():
+            task.cancel()
+
+    async def _phase_watchdog_task(
+        self, workflow_id: str, phase: str, timeout_secs: int
+    ) -> None:
+        """Coroutine: sleep, then fail the workflow if still in `phase`."""
+        try:
+            # Emit a "still working" heartbeat at ~half the timeout
+            await asyncio.sleep(timeout_secs // 2)
+            state_machine = self._active_workflows.get(workflow_id)
+            if state_machine and state_machine.context.state.value == phase:
+                await self._emit_gui_event(
+                    state_machine, "milestone",
+                    message=f"Still working on {phase.replace('_', ' ')}…",
+                    level="info",
+                )
+            await asyncio.sleep(timeout_secs - timeout_secs // 2)
+            state_machine = self._active_workflows.get(workflow_id)
+            if not state_machine:
+                return
+            if state_machine.context.state.value != phase:
+                return  # Phase already advanced — nothing to do
+            self.logger.error(
+                "phase_watchdog_timeout",
+                workflow_id=workflow_id,
+                phase=phase,
+                timeout_secs=timeout_secs,
+            )
+            await self._emit_gui_event(
+                state_machine, "milestone",
+                message=f"Phase '{phase.replace('_', ' ')}' timed out after {timeout_secs}s",
+                level="error",
+            )
+            from src.orchestration.workflow import WorkflowTransition
+            failure_map = {
+                "scraping":         WorkflowTransition.SCRAPE_FAILURE,
+                "analyzing":        WorkflowTransition.ANALYZE_FAILURE,
+                "provisioning_env": WorkflowTransition.PROVISION_ENV_FAILURE,
+                "generating":       WorkflowTransition.GENERATE_FAILURE,
+                "validating":       WorkflowTransition.VALIDATE_FAILURE,
+                "reporting":        WorkflowTransition.REPORT_FAILURE,
+            }
+            transition = failure_map.get(phase)
+            if transition:
+                try:
+                    state_machine.transition(
+                        transition,
+                        error={"message": f"Agent timed out after {timeout_secs}s"},
+                    )
+                    await self._store_workflow(state_machine.context)
+                    if phase != "reporting":
+                        # For provisioning timeouts, record a failure handle so the report
+                        # has something to show in the environment tab.
+                        if phase == "provisioning_env" and not state_machine.context.metadata.get("environment_handle"):
+                            state_machine.context.metadata["environment_handle"] = {
+                                "status": "timeout",
+                                "strategy": "unknown",
+                                "diagnostics": {
+                                    "error": f"Environment agent did not respond within {timeout_secs}s",
+                                    "phase": "provisioning_env",
+                                },
+                            }
+                        await self._start_reporting(state_machine)
+                    else:
+                        # Reporting timed out — move to FAILED so pipeline.run() can exit.
+                        # Avoid calling _cleanup_workflow_state here because it calls
+                        # _cancel_phase_watchdog, which would cancel *this* running task.
+                        try:
+                            state_machine.transition(WorkflowTransition.CANCEL)
+                            await self._store_workflow(state_machine.context)
+                            self._active_workflows.pop(workflow_id, None)
+                            # Pipeline shutdown() will flush traces via flush_all()
+                        except Exception as _ce:
+                            self.logger.error("watchdog_reporting_cancel_failed", error=str(_ce))
+                except Exception as exc:
+                    self.logger.error("watchdog_transition_failed", error=str(exc))
+        except asyncio.CancelledError:
+            pass  # Normal cancellation when phase completes
 
     def get_capabilities(self) -> list[AgentCapability]:
         """Return orchestrator capabilities."""
@@ -253,7 +405,6 @@ class Orchestrator(BaseAgent):
     async def _handle_event(self, message: Message) -> None:
         """Handle event messages from agents."""
         event_type = message.event_type
-        payload = message.payload
 
         self.logger.debug(
             "event_received",
@@ -322,6 +473,13 @@ class Orchestrator(BaseAgent):
                 workflow_id=state_machine.context.workflow_id,
                 scraper=scraper.agent_id,
             )
+            await self._emit_gui_event(
+                state_machine,
+                "phase_started",
+                phase="scraping",
+                message="Gathering CVE intelligence",
+            )
+            await self._schedule_phase_watchdog(state_machine, "scraping", 120)
 
         except Exception as e:
             self.logger.error("start_scraping_failed", error=str(e))
@@ -337,6 +495,7 @@ class Orchestrator(BaseAgent):
         message: Message,
     ) -> None:
         """Handle successful task completion."""
+        self._cancel_phase_watchdog(state_machine.context.workflow_id)
         current_state = state_machine.context.state
 
         # Check if this is a refinement response
@@ -365,6 +524,32 @@ class Orchestrator(BaseAgent):
                 result=message.payload,
             )
             await self._store_workflow(state_machine.context)
+            sr = state_machine.context.scraping_result or {}
+            await self._emit_gui_event(
+                state_machine, "milestone",
+                message="CVE intelligence collected",
+                level="success",
+            )
+            await self._emit_gui_event(
+                state_machine, "state_data",
+                slice="vulnerability",
+                data={
+                    "cve_id": state_machine.context.cve_id,
+                    "description": sr.get("description", ""),
+                    "severity": sr.get("severity", "Unknown"),
+                    "cvss_score": sr.get("cvss_score", "N/A"),
+                    "cvss_vector": sr.get("cvss_vector", ""),
+                    "cwe_id": sr.get("cwe_id", "Unknown"),
+                    "cwe_name": sr.get("cwe_name", ""),
+                    "affected_product": sr.get("affected_product", "Unknown"),
+                    "affected_vendor": sr.get("affected_vendor", "Unknown"),
+                    "affected_versions": (sr.get("affected_versions") or [])[:6],
+                    "published_date": sr.get("published_date", ""),
+                    "references": _flatten_refs(sr.get("references"))[:8],
+                    "patch_diffs_count": len(sr.get("patch_diffs") or []),
+                    "reference_content_count": len(sr.get("reference_content") or []),
+                },
+            )
             # Continue to analysis
             await self._start_analysis(state_machine)
 
@@ -372,12 +557,41 @@ class Orchestrator(BaseAgent):
             # AnalyzerAgent returns: {"cve_id": ..., "workflow_id": ..., "analysis": {...}}
             # Extract the "analysis" field for storage
             analysis_data = message.payload.get("analysis", {})
+            vuln_type = analysis_data.get("vulnerability_type", "")
             state_machine.transition(
                 WorkflowTransition.ANALYZE_SUCCESS,
                 result=analysis_data,
             )
             await self._store_workflow(state_machine.context)
-
+            await self._emit_gui_event(
+                state_machine, "milestone",
+                message=f"Attack surface mapped{f' — {vuln_type}' if vuln_type else ''}",
+                level="success",
+                vuln_type=vuln_type,
+            )
+            entry_points = analysis_data.get("entry_points") or []
+            attack_vectors = analysis_data.get("attack_vectors") or []
+            primitives = analysis_data.get("exploit_primitives") or []
+            await self._emit_gui_event(
+                state_machine, "state_data",
+                slice="analysis",
+                data={
+                    "vulnerability_type": vuln_type,
+                    "vulnerable_parameter": analysis_data.get("vulnerable_parameter"),
+                    "entry_points": entry_points[:8],
+                    "entry_points_total": len(entry_points),
+                    "attack_vectors": [
+                        {
+                            "type": av.get("type") or av.get("vector_type") or "—",
+                            "description": (av.get("description") or av.get("detail") or "")[:240],
+                        } for av in attack_vectors[:6]
+                    ],
+                    "exploit_primitives_count": len(primitives),
+                    "patch_completeness": analysis_data.get("patch_completeness"),
+                    "taint_flow_summary": (analysis_data.get("taint_flow_summary") or "")[:600],
+                    "exploit_strategy": (analysis_data.get("exploit_strategy") or "")[:600],
+                },
+            )
             # Environment provisioning is mandatory — EnvironmentAgent is the
             # sole source of the workflow network and target URL.
             await self._start_env_provisioning(state_machine)
@@ -392,9 +606,30 @@ class Orchestrator(BaseAgent):
                     result=handle_dict,
                 )
                 state_machine.context.metadata["environment_handle"] = handle_dict
-                state_machine.context.metadata["target_url"] = handle_dict.get("target_url_internal")
+                target_url = handle_dict.get("target_url_internal")
+                state_machine.context.metadata["target_url"] = target_url
                 state_machine.context.metadata["target_deployed"] = True
                 await self._store_workflow(state_machine.context)
+                await self._emit_gui_event(
+                    state_machine, "milestone",
+                    message=f"Target environment ready{f' at {target_url}' if target_url else ''}",
+                    level="success",
+                )
+                await self._emit_gui_event(
+                    state_machine, "state_data",
+                    slice="environment",
+                    data={
+                        "status": handle_dict.get("status"),
+                        "strategy": handle_dict.get("strategy"),
+                        "target_url_internal": handle_dict.get("target_url_internal"),
+                        "target_url_external": handle_dict.get("target_url_external"),
+                        "image": handle_dict.get("image") or handle_dict.get("registry_image"),
+                        "container_name": handle_dict.get("container_name"),
+                        "network_name": handle_dict.get("network_name"),
+                        "readiness_proof": handle_dict.get("readiness_proof") or {},
+                        "attempt_count": len(handle_dict.get("attempt_history") or handle_dict.get("attempts") or []),
+                    },
+                )
                 await self._start_generation(state_machine)
             else:
                 # Honest failure path: skip generation/validation, go to reporting.
@@ -408,6 +643,21 @@ class Orchestrator(BaseAgent):
                 )
                 state_machine.context.metadata["environment_handle"] = handle_dict
                 await self._store_workflow(state_machine.context)
+                await self._emit_gui_event(
+                    state_machine, "milestone",
+                    message="Environment provisioning failed — see diagnostics",
+                    level="warning",
+                )
+                await self._emit_gui_event(
+                    state_machine, "state_data",
+                    slice="environment",
+                    data={
+                        "status": handle_dict.get("status") or "failed",
+                        "strategy": handle_dict.get("strategy"),
+                        "diagnostics": handle_dict.get("diagnostics") or {},
+                        "attempt_count": len(handle_dict.get("attempt_history") or handle_dict.get("attempts") or []),
+                    },
+                )
                 await self._start_reporting(state_machine)
 
         elif current_state == WorkflowState.GENERATING:
@@ -432,6 +682,28 @@ class Orchestrator(BaseAgent):
                 result=generation_data,
             )
             await self._store_workflow(state_machine.context)
+            await self._emit_gui_event(
+                state_machine, "milestone",
+                message="Exploit built — running in isolation",
+                level="info",
+            )
+            exploit_obj = generation_data.get("exploit") or {}
+            iter_idx = state_machine.context.metadata.get("refinement_attempts", 0)
+            await self._emit_gui_event(
+                state_machine, "state_data",
+                slice="exploit",
+                data={
+                    "language": exploit_obj.get("language") or "python",
+                    "type": exploit_obj.get("type") or exploit_obj.get("exploit_type"),
+                    "code": exploit_obj.get("code") or "",
+                    "code_length": len(exploit_obj.get("code") or ""),
+                    "dependencies": exploit_obj.get("dependencies") or [],
+                    "usage": exploit_obj.get("usage") or "",
+                    "refinement_iteration": iter_idx,
+                    "tool_call_count": (session_summary or {}).get("tool_call_count"),
+                    "approaches_count": len((session_summary or {}).get("approaches_tried") or []),
+                },
+            )
             await self._start_validation(state_machine)
 
         elif current_state == WorkflowState.VALIDATING:
@@ -447,6 +719,21 @@ class Orchestrator(BaseAgent):
                 reasoning=(validation_result.get("evidence", {}).get("reasoning", "") or "")[:300],
             )
 
+            # Emit a snapshot of the validation outcome for the live GUI panel.
+            await self._emit_gui_event(
+                state_machine, "state_data",
+                slice="validation",
+                data={
+                    "success": bool(validation_result.get("success")),
+                    "exit_code": (validation_result.get("evidence") or {}).get("exit_code"),
+                    "execution_time": validation_result.get("execution_time"),
+                    "failure_type": (validation_result.get("evidence") or {}).get("failure_type", ""),
+                    "logs_preview": (validation_result.get("logs") or "")[-2000:],
+                    "keywords_found": (validation_result.get("success_indicators") or {}).get("keywords_found", []),
+                    "reasoning": ((validation_result.get("evidence") or {}).get("reasoning") or "")[:500],
+                },
+            )
+
             if validation_result.get("success"):
                 # Validation succeeded
                 state_machine.transition(
@@ -456,6 +743,11 @@ class Orchestrator(BaseAgent):
                 # Clear refinement attempts on successful validation
                 state_machine.context.metadata["refinement_attempts"] = 0
                 await self._store_workflow(state_machine.context)
+                await self._emit_gui_event(
+                    state_machine, "milestone",
+                    message="Exploit confirmed working",
+                    level="success",
+                )
                 await self._start_reporting(state_machine)
             else:
                 # Validation failed - check for refinement
@@ -464,9 +756,18 @@ class Orchestrator(BaseAgent):
                     result=validation_result,
                 )
                 await self._store_workflow(state_machine.context)
+                await self._emit_gui_event(
+                    state_machine, "milestone",
+                    message="Exploit did not succeed — analysing failure",
+                    level="warning",
+                )
                 await self._handle_validation_failure_with_refinement(state_machine, validation_result)
 
         elif current_state == WorkflowState.REPORTING:
+            # Guard: ignore stale responses from non-reporter agents that arrive
+            # after the state has already been moved to REPORTING.
+            if message.action != ActionType.GENERATE_REPORT:
+                return
             state_machine.transition(
                 WorkflowTransition.REPORT_SUCCESS,
                 result=message.payload,
@@ -481,6 +782,12 @@ class Orchestrator(BaseAgent):
                 "workflow_completed",
                 workflow_id=state_machine.context.workflow_id,
             )
+            await self._emit_gui_event(
+                state_machine, "run_completed",
+                message="Assessment complete",
+                report_path=message.payload.get("report_path"),
+                report_data_path=message.payload.get("report_data_path"),
+            )
 
     async def _handle_task_failure(
         self,
@@ -488,6 +795,7 @@ class Orchestrator(BaseAgent):
         message: Message,
     ) -> None:
         """Handle task failure."""
+        self._cancel_phase_watchdog(state_machine.context.workflow_id)
         current_state = state_machine.context.state
         error = message.error
 
@@ -571,7 +879,7 @@ class Orchestrator(BaseAgent):
                 "affected_product": scraping_result.get("affected_product"),
                 "affected_vendor": scraping_result.get("affected_vendor"),
                 "affected_versions": scraping_result.get("affected_versions", []),
-                "references": scraping_result.get("references", []),
+                "references": _flatten_refs(scraping_result.get("references")),
             }
 
             # Extract source code from scraping result (if available)
@@ -653,6 +961,13 @@ class Orchestrator(BaseAgent):
                 workflow_id=workflow_id,
                 analyzer=analyzer.agent_id,
             )
+            await self._emit_gui_event(
+                state_machine,
+                "phase_started",
+                phase="analyzing",
+                message="Analyzing attack surface",
+            )
+            await self._schedule_phase_watchdog(state_machine, "analyzing", 240)
 
             # Response will be handled by _handle_response
             # Don't transition here - wait for analyzer response
@@ -710,17 +1025,22 @@ class Orchestrator(BaseAgent):
             env_agent = env_agents[0]
             nvd_data = scraping_result.get("nvd_data") or scraping_result
 
+            provision_payload: dict = {
+                "workflow_id": workflow_id,
+                "cve_id": cve_id,
+                "analysis": analysis_result,
+                "scraping": scraping_result,
+                "nvd_data": nvd_data,
+            }
+            gui_run_id = state_machine.context.metadata.get("gui_run_id")
+            if gui_run_id:
+                provision_payload["gui_run_id"] = gui_run_id
+
             request = create_request(
                 sender=self.agent_id,
                 recipient=env_agent.agent_id,
                 action=ActionType.PROVISION_ENVIRONMENT,
-                payload={
-                    "workflow_id": workflow_id,
-                    "cve_id": cve_id,
-                    "analysis": analysis_result,
-                    "scraping": scraping_result,
-                    "nvd_data": nvd_data,
-                },
+                payload=provision_payload,
                 priority=Priority.HIGH,
             )
             await self.message_broker.send_message(request)
@@ -730,6 +1050,15 @@ class Orchestrator(BaseAgent):
                 workflow_id=workflow_id,
                 env_agent=env_agent.agent_id,
             )
+            await self._emit_gui_event(
+                state_machine,
+                "phase_started",
+                phase="provisioning_env",
+                message="Provisioning target environment",
+            )
+            from src.config.settings import settings as _s
+            _prov_timeout = _s.env_provisioning.max_wallclock_seconds + 60
+            await self._schedule_phase_watchdog(state_machine, "provisioning_env", _prov_timeout)
 
         except Exception as e:
             self.logger.error("env_provisioning_dispatch_failed", error=str(e))
@@ -752,8 +1081,6 @@ class Orchestrator(BaseAgent):
             cve_id = state_machine.context.cve_id
             workflow_id = state_machine.context.workflow_id
             target_url = state_machine.context.metadata.get("target_url", "http://localhost:8080")
-            vuln_type = analysis_result.get("vulnerability_type", "unknown")
-
             self.logger.info(
                 "starting_generation",
                 cve_id=cve_id,
@@ -776,6 +1103,7 @@ class Orchestrator(BaseAgent):
 
             generator = generator_agents[0]
 
+            env_handle = state_machine.context.metadata.get("environment_handle")
             gen_payload = {
                 "workflow_id": workflow_id,
                 "cve_id": cve_id,
@@ -799,6 +1127,13 @@ class Orchestrator(BaseAgent):
                 workflow_id=workflow_id,
                 generator=generator.agent_id,
             )
+            await self._emit_gui_event(
+                state_machine,
+                "phase_started",
+                phase="generating",
+                message="Building exploit",
+            )
+            await self._schedule_phase_watchdog(state_machine, "generating", 480)
 
         except Exception as e:
             self.logger.error("generation_failed", error=str(e))
@@ -995,6 +1330,13 @@ class Orchestrator(BaseAgent):
                 validator=validator.agent_id,
                 vuln_type=vuln_type,
             )
+            await self._emit_gui_event(
+                state_machine,
+                "phase_started",
+                phase="validating",
+                message="Running exploit in isolation",
+            )
+            await self._schedule_phase_watchdog(state_machine, "validating", 180)
 
         except Exception as e:
             self.logger.error("validation_failed", error=str(e))
@@ -1185,6 +1527,14 @@ class Orchestrator(BaseAgent):
             current_score=current_score,
             history_length=len(refinement_history),
         )
+        await self._emit_gui_event(
+            state_machine,
+            "milestone",
+            message=f"Refining exploit (attempt {iteration}/{max_iterations})",
+            level="info",
+            iteration=iteration,
+            max_iterations=max_iterations,
+        )
 
         # Record refinement start for pipeline trace (includes adaptive thresholds)
         trace_record(
@@ -1294,6 +1644,8 @@ class Orchestrator(BaseAgent):
 
         await self.message_broker.send_message(request)
         await self._store_workflow(state_machine.context)
+        # Guard against the generator hanging on this refinement iteration
+        await self._schedule_phase_watchdog(state_machine, "generating", 480)
 
     def _calculate_validation_score(self, validation_result: dict) -> float:
         """Calculate validation quality score (0.0 to 1.0) for plateau detection."""
@@ -1365,7 +1717,22 @@ class Orchestrator(BaseAgent):
     async def _start_reporting(self, state_machine: WorkflowStateMachine) -> None:
         """Start reporting phase with ReportingAgent."""
         try:
-            # Note: State should already be REPORTING from previous VALIDATE_SUCCESS transition
+            # Ensure we are in REPORTING state before dispatching the reporter request.
+            # _start_reporting can be called from failure states (env_failed, gen_failed,
+            # validating_failed, watchdog) where state != REPORTING.  _handle_task_success
+            # only processes the reporter response when state == REPORTING, so we must
+            # transition there first.
+            if state_machine.context.state != WorkflowState.REPORTING:
+                try:
+                    state_machine.transition(WorkflowTransition.REPORT_SUCCESS, result={})
+                    await self._store_workflow(state_machine.context)
+                except Exception as _te:
+                    self.logger.warning(
+                        "reporting_state_transition_failed",
+                        from_state=state_machine.context.state.value,
+                        error=str(_te),
+                    )
+
             # Collect all workflow data
             cve_id = state_machine.context.cve_id
             workflow_id = state_machine.context.workflow_id
@@ -1399,7 +1766,7 @@ class Orchestrator(BaseAgent):
                     "affected_vendor": scraping_result.get("affected_vendor", "Unknown"),
                     "affected_versions": scraping_result.get("affected_versions", []),
                     "published_date": scraping_result.get("published_date", "Unknown"),
-                    "references": scraping_result.get("references", []),
+                    "references": _flatten_refs(scraping_result.get("references")),
                     "vulnerability_type": analysis_result.get("vulnerability_type", "Unknown"),
                 },
                 "analysis": analysis_result,
@@ -1434,10 +1801,9 @@ class Orchestrator(BaseAgent):
                     available_agents=[f"{a.agent_id}({a.status})" for a in all_agents],
                     looking_for=ActionType.GENERATE_REPORT.value,
                 )
-                # Skip reporting - transition to completed
-                # Use START transition to move from VALIDATING_FAILED to REPORTING, then REPORT_SUCCESS
-                if state_machine.context.state == WorkflowState.VALIDATING_FAILED:
-                    # For failed validation, we still want to report (even if partial)
+                # Skip reporting — force state to REPORTING so REPORT_SUCCESS → COMPLETED works
+                # regardless of which failure state we came from.
+                if state_machine.context.state != WorkflowState.REPORTING:
                     state_machine.context.state = WorkflowState.REPORTING
 
                 state_machine.transition(
@@ -1480,6 +1846,13 @@ class Orchestrator(BaseAgent):
                 reporter=reporter.agent_id,
                 workflow_id=workflow_id,
             )
+            await self._emit_gui_event(
+                state_machine,
+                "phase_started",
+                phase="reporting",
+                message="Generating assessment report",
+            )
+            await self._schedule_phase_watchdog(state_machine, "reporting", 120)
 
             # Note: Response will be handled by _handle_response
             # Don't transition here - wait for reporter response
@@ -1492,9 +1865,8 @@ class Orchestrator(BaseAgent):
             )
             await self._store_workflow(state_machine.context)
 
-    async def _update_workflow_from_event(self, message: Message) -> None:
+    async def _update_workflow_from_event(self, _message: Message) -> None:
         """Update workflow state from event."""
-        # Will be implemented when needed
         pass
 
     async def _store_workflow(self, context: WorkflowContext) -> None:
@@ -1517,6 +1889,9 @@ class Orchestrator(BaseAgent):
         This is important for long-running systems to prevent memory leaks.
         """
         try:
+            # Cancel any lingering watchdog before removing the state machine
+            self._cancel_phase_watchdog(workflow_id)
+
             # Flush pipeline trace to file (agentic tool calls, refinement loops)
             trace_path = flush_trace(workflow_id)
             if trace_path:
@@ -1530,6 +1905,10 @@ class Orchestrator(BaseAgent):
                 if state_machine:
                     state_machine.context.metadata["pipeline_trace_path"] = str(trace_path)
                     await self._store_workflow(state_machine.context)
+
+            # Remove from active-workflow map to free memory (do this after trace write)
+            self._active_workflows.pop(workflow_id, None)
+
             # Find generator agents and clean up their workflow state
             generator_agents = await self.agent_registry.find_agent_by_capability(
                 ActionType.GENERATE_EXPLOIT.value
@@ -1583,6 +1962,6 @@ class Orchestrator(BaseAgent):
     async def list_active_workflows(self) -> list[dict[str, Any]]:
         """List all active workflows."""
         workflows = []
-        for workflow_id, state_machine in self._active_workflows.items():
+        for _, state_machine in self._active_workflows.items():
             workflows.append(state_machine.get_progress())
         return workflows

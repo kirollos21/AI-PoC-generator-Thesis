@@ -14,9 +14,13 @@
       "Bash(python3 -c \"import sys,json; data=json.load\\(sys.stdin\\); [print\\(i['sha'], i['commit']['message'][:120]\\) for i in data.get\\('items',[]\\)]\")",
       "Bash(grep -E \"\\\\.py$\")",
       "Bash(bash scripts/setup_database.sh)",
-      "Read(//tmp/e2e-logs/**)"
+      "Read(//tmp/e2e-logs/**)",
+      "Bash(rm /home/mohab/Desktop/AI-PoC-generator-Thesis/src/gui/report_api.py)",
+      "Bash(rm /home/mohab/Desktop/AI-PoC-generator-Thesis/src/gui/__pycache__/report_api.cpython-312.pyc)",
+      "Bash(tee /tmp/pipeline_run.log)"
     ],
     "deny": [],
     "ask": []
-  }
+  },
+  "enabledPlugins": {}
 }

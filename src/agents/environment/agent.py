@@ -122,6 +122,7 @@ class EnvironmentAgent(BaseAgent):
         analysis = payload.get("analysis") or None
         scraping = payload.get("scraping") or None
         nvd_data = payload.get("nvd_data") or None
+        gui_run_id = payload.get("gui_run_id")
 
         self.logger.info(
             "provision_request_received",
@@ -129,9 +130,39 @@ class EnvironmentAgent(BaseAgent):
             workflow_id=workflow_id,
         )
 
+        # Build a thread-safe progress callback if the request came from the GUI.
+        # The provisioner runs in a worker thread so we use run_coroutine_threadsafe
+        # to post milestone events back to the async event loop.
+        loop = asyncio.get_running_loop()
+        progress_cb = None
+        if gui_run_id:
+            try:
+                from src.gui.event_bus import event_bus as _gui_bus
+                _captured_run_id = gui_run_id
+                _captured_loop = loop
+                _captured_bus = _gui_bus
+
+                def _progress_cb(message: str, level: str = "info", **extra):
+                    asyncio.run_coroutine_threadsafe(
+                        _captured_bus.publish(
+                            _captured_run_id,
+                            {
+                                "type": "milestone",
+                                "run_id": _captured_run_id,
+                                "message": message,
+                                "level": level,
+                                **extra,
+                            },
+                        ),
+                        _captured_loop,
+                    )
+
+                progress_cb = _progress_cb
+            except Exception:
+                pass  # GUI event bus unavailable — degrade gracefully
+
         # Run provisioner in a worker thread (provisioner uses blocking
         # subprocess + anthropic SDK calls).
-        loop = asyncio.get_running_loop()
         handle: EnvironmentHandle = await loop.run_in_executor(
             None,
             lambda: self.provisioner.provision(
@@ -140,6 +171,7 @@ class EnvironmentAgent(BaseAgent):
                 nvd_data=nvd_data,
                 analysis=analysis,
                 scraping=scraping,
+                progress_cb=progress_cb,
             ),
         )
 
@@ -159,7 +191,7 @@ class EnvironmentAgent(BaseAgent):
         return create_response(
             message,
             self.agent_id,
-            payload={"handle": handle.to_dict()},
+            payload={"workflow_id": workflow_id, "handle": handle.to_dict()},
             error=None if handle.is_ready() else {
                 "message": handle.diagnostics.get("final_error_summary") or handle.status.value,
                 "type": "ProvisioningFailure",

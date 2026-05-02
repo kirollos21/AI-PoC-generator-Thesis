@@ -38,6 +38,7 @@ from src.agents.environment.models import (
     ProbeSpec,
     StrategyName,
 )
+from src.agents.environment.probe_verdict import LLMProbeVerdict
 from src.agents.environment.topology import workflow_container_name
 
 logger = structlog.get_logger()
@@ -204,8 +205,13 @@ class ProbeRunner:
     Host-side Docker CLI is used so we don't need to mount the socket.
     """
 
-    def __init__(self, image: str = PROBE_RUNNER_IMAGE):
+    def __init__(
+        self,
+        image: str = PROBE_RUNNER_IMAGE,
+        llm_verdict: Optional[LLMProbeVerdict] = None,
+    ):
         self.image = image
+        self.llm_verdict = llm_verdict or LLMProbeVerdict()
         self.logger = logger.bind(component="env_probe")
 
     def run(
@@ -215,6 +221,7 @@ class ProbeRunner:
         intel: CVEEnvIntel,
         workflow_network: str,
         timeout_seconds: int = 120,
+        budget_llm_call_cb=None,
     ) -> ProbeResult:
         """
         Execute the probe and return a structured result.
@@ -278,6 +285,22 @@ class ProbeRunner:
             self._apply_config_check(
                 result=result, spec=spec, intel=intel, probe_spec=probe_spec
             )
+        # LLM verdict: when reachability is OK but the heuristic decided the
+        # surface is unhealthy, ask the LLM to re-judge against the actual
+        # response body. The verdict is upgrade-only — it can flip a heuristic
+        # FAIL into a PASS but never the other way around.
+        if (
+            result.reachability_ok
+            and not result.passed
+            and not result.surface_ok
+            and (result.surface_status_code is not None or result.raw_response_excerpt)
+        ):
+            self._apply_llm_verdict(
+                result=result,
+                intel=intel,
+                probe_spec=probe_spec,
+                budget_llm_call_cb=budget_llm_call_cb,
+            )
         return result
 
     # ------ helpers ------
@@ -334,11 +357,6 @@ class ProbeRunner:
                 spec.strategy, intel
             ),
         }
-        # Fall back to the CVE surface endpoint if the probe spec didn't set one
-        if not out["surface_check_url"] and intel.vuln_surface.endpoint:
-            out["surface_check_url"] = _resolve_url(
-                intel.vuln_surface.endpoint, host, port
-            )
         return out
 
     def _apply_config_check(
@@ -435,6 +453,68 @@ class ProbeRunner:
         )
         if result.version_match_required and not result.version_match_satisfied:
             result.passed = False
+
+    def _apply_llm_verdict(
+        self,
+        *,
+        result: ProbeResult,
+        intel: CVEEnvIntel,
+        probe_spec: dict,
+        budget_llm_call_cb,
+    ) -> None:
+        """Re-judge a heuristic FAIL via the LLM and upgrade if confident.
+
+        Only runs when the heuristic decided the surface was unhealthy but
+        we have evidence (status code / body) that the LLM can read. We
+        only upgrade — never downgrade — to keep the safety contract
+        (heuristic PASS means real PASS) and bound the cost.
+        """
+        if self.llm_verdict is None:
+            return
+        # version_match_required cases (synth/source_build) need explicit
+        # proof of the vulnerable component; the LLM can be fooled by a
+        # generic landing page so we don't let it override that gate.
+        if result.version_match_required and not result.version_match_satisfied:
+            return
+        try:
+            verdict = self.llm_verdict.judge(
+                cve_id=intel.cve_id,
+                intel=intel,
+                result=result,
+                probe_spec=probe_spec,
+                budget_llm_call_cb=budget_llm_call_cb,
+            )
+        except Exception as e:
+            self.logger.warning("llm_verdict_invocation_failed", error=str(e))
+            return
+        if verdict is None or not verdict.healthy:
+            return
+        # Only trust strong verdicts; weak confidence can paper over real
+        # broken environments.
+        if verdict.confidence < 0.6:
+            self.logger.info(
+                "llm_verdict_low_confidence_ignored",
+                confidence=verdict.confidence,
+                reason=verdict.reason[:120],
+            )
+            return
+        prior_error = result.error_message or ""
+        result.surface_ok = True
+        result.passed = bool(
+            result.reachability_ok
+            and result.version_ok
+            and result.surface_ok
+            and result.config_ok
+        )
+        if result.version_match_required and not result.version_match_satisfied:
+            result.passed = False
+        # Annotate the error_message so downstream logs / handles record
+        # that the upgrade happened and why.
+        upgrade_note = f"surface upgraded by LLM verdict: {verdict.reason[:160]}"
+        result.error_message = (
+            f"{upgrade_note} | prior: {prior_error[:200]}"
+            if prior_error else upgrade_note
+        )
 
     def _parse_probe_output(
         self,

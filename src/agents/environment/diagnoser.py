@@ -86,14 +86,20 @@ class FailureDiagnoser:
                 elif not pr.version_ok:
                     heuristic_ft = EnvFailureType.VERSION_MISMATCH.value
 
-        # Use the LLM only when heuristics don't give us actionable refinement
-        should_use_llm = self._should_consult_llm(
-            heuristic_ft=heuristic_ft,
-            outcome=outcome,
-            prior_attempts=prior_attempts or [],
-        )
+        # LLM-first: heuristic provides a starting classification, but for
+        # context-dependent failures we always defer to the LLM when it's
+        # available. The heuristic-only path is reserved for failures whose
+        # evidence is unambiguous in stderr (image not found, pull denied,
+        # Dockerfile build error), where the LLM adds no useful context and
+        # would just burn budget.
+        if self._heuristic_is_definitive(heuristic_ft):
+            return self._heuristic_diagnosis(
+                outcome=outcome,
+                heuristic_ft=heuristic_ft,
+                intel=intel,
+            )
 
-        if should_use_llm and self.llm_client.initialize():
+        if self.llm_client.initialize():
             if budget_llm_call_cb:
                 budget_llm_call_cb()
             try:
@@ -116,22 +122,18 @@ class FailureDiagnoser:
 
     # ------ LLM-backed ------
 
-    def _should_consult_llm(
-        self,
-        *,
-        heuristic_ft: Optional[str],
-        outcome: AttemptOutcome,
-        prior_attempts: list[AttemptOutcome],
-    ) -> bool:
-        # Ambiguous heuristic → LLM
-        if not heuristic_ft or heuristic_ft == EnvFailureType.UNKNOWN.value:
-            return True
-        # Repeated same failure type → LLM (our refinements aren't working)
-        if len(prior_attempts) >= 2:
-            recent_types = [self._cheap_classify(a) for a in prior_attempts[-2:]]
-            if all(t == heuristic_ft for t in recent_types):
-                return True
-        return False
+    # Failure types where heuristic evidence (stderr lines) is unambiguous
+    # and the LLM would add no useful context. Kept short on purpose —
+    # everything else benefits from LLM judgement.
+    _DEFINITIVE_HEURISTIC_TYPES = {
+        EnvFailureType.IMAGE_NOT_FOUND.value,
+        EnvFailureType.IMAGE_PULL_DENIED.value,
+        EnvFailureType.BUILD_ERROR.value,
+    }
+
+    def _heuristic_is_definitive(self, heuristic_ft: Optional[str]) -> bool:
+        """True when the heuristic classification is clear from stderr alone."""
+        return bool(heuristic_ft) and heuristic_ft in self._DEFINITIVE_HEURISTIC_TYPES
 
     def _cheap_classify(self, outcome: AttemptOutcome) -> Optional[str]:
         stderr = outcome.hard_stderr or ""

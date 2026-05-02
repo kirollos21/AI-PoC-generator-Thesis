@@ -137,6 +137,14 @@ class ReportingAgent(BaseAgent):
             with open(report_path, 'w') as f:
                 f.write(report_content)
 
+            # Write structured JSON alongside markdown for the GUI report viewer.
+            data_path = self.reports_dir / f"{workflow_id}_{timestamp}_data.json"
+            try:
+                with open(data_path, 'w') as f:
+                    json.dump(workflow_data, f, default=str, indent=2)
+            except Exception as _e:
+                self.logger.warning("gui_data_write_failed", error=str(_e))
+
             if self.report_repo:
                 async with self.database.get_async_session() as session:
                     self.report_repo = ReportRepository(session)
@@ -179,6 +187,7 @@ class ReportingAgent(BaseAgent):
                     "cve_id": cve_id,
                     "workflow_id": workflow_id,
                     "report_path": str(report_path),
+                    "report_data_path": str(data_path) if data_path.exists() else None,
                     "report_size": report_path.stat().st_size,
                     "format": output_format,
                 },

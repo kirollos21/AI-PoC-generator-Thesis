@@ -86,6 +86,8 @@ VALID_TRANSITIONS: dict[WorkflowState, list[tuple[WorkflowTransition, WorkflowSt
     ],
     WorkflowState.SCRAPING_FAILED: [
         (WorkflowTransition.RETRY, WorkflowState.SCRAPING),
+        (WorkflowTransition.REPORT_SUCCESS, WorkflowState.REPORTING),
+        (WorkflowTransition.REPORT_FAILURE, WorkflowState.REPORTING_FAILED),
         (WorkflowTransition.CANCEL, WorkflowState.FAILED),
     ],
     WorkflowState.ANALYZING: [
@@ -95,6 +97,8 @@ VALID_TRANSITIONS: dict[WorkflowState, list[tuple[WorkflowTransition, WorkflowSt
     ],
     WorkflowState.ANALYZING_FAILED: [
         (WorkflowTransition.RETRY, WorkflowState.ANALYZING),
+        (WorkflowTransition.REPORT_SUCCESS, WorkflowState.REPORTING),
+        (WorkflowTransition.REPORT_FAILURE, WorkflowState.REPORTING_FAILED),
         (WorkflowTransition.CANCEL, WorkflowState.FAILED),
     ],
     WorkflowState.PROVISIONING_ENV: [
@@ -117,6 +121,8 @@ VALID_TRANSITIONS: dict[WorkflowState, list[tuple[WorkflowTransition, WorkflowSt
     ],
     WorkflowState.GENERATING_FAILED: [
         (WorkflowTransition.RETRY, WorkflowState.GENERATING),
+        (WorkflowTransition.REPORT_SUCCESS, WorkflowState.REPORTING),
+        (WorkflowTransition.REPORT_FAILURE, WorkflowState.REPORTING_FAILED),
         (WorkflowTransition.CANCEL, WorkflowState.FAILED),
     ],
     WorkflowState.VALIDATING: [

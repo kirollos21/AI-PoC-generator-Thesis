@@ -108,12 +108,15 @@ probe_spec rules:
 - Set `version_check_url` to an unauthenticated path that reveals the
   fingerprint; prefer login pages, health pages, or the product's public
   landing page.
-- `surface_check_url`: set to `"/"` with `surface_check_expected_status: 200`
-  for the vast majority of web applications. Do NOT use versioned admin API
-  paths (e.g. `/api/v1/admin/...`, `/rest/api/...`) — these return 404 when
-  the API version changes and will fail the probe even when the service is
-  healthy. Only set a specific path when "/" is genuinely broken or redirects
-  to an incomplete install wizard that will never resolve.
+- `surface_check_url`: ALWAYS set to `"/"` with `surface_check_expected_status: 200`.
+  Never use: setup/install wizard paths (`/setup/...`, `/install/...`), the
+  CVE vulnerability endpoint, versioned admin API paths
+  (`/api/v1/admin/...`, `/rest/api/...`), or authentication endpoints. These
+  return 404 or 401/403 when the app state changes and will cause false probe
+  failures. The surface check confirms the HTTP server is responding — not
+  that the vulnerability endpoint is accessible. Leave `surface_check_url` as
+  `"/"` even when root redirects to a setup wizard; a 302 redirect passes the
+  surface check.
 
 - For non-HTTP components (Redis, MongoDB, Memcached, MySQL, Postgres,
   RabbitMQ, SSH, gRPC, raw TCP, ...):

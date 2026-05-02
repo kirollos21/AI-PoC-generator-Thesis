@@ -43,8 +43,10 @@ Each <action> has a `"kind"` discriminator. The allowed kinds and fields are:
 1. wait_for_http
    { "kind": "wait_for_http", "path": "/login", "host": null, "port": null,
      "expect_status": 200, "timeout_seconds": 240, "poll_interval_seconds": 3.0 }
-   NOTE: Use timeout_seconds >= 240 when the service depends on a database
-   (MySQL, PostgreSQL) — first-boot database migration can take 2-3 minutes.
+   NOTE: Use timeout_seconds >= 600 for Java-based services (Confluence, JIRA,
+   Bitbucket, SonarQube, Jenkins) — JVM startup plus first-boot database
+   migration can take 5-10 minutes. Use timeout_seconds >= 300 for other
+   database-dependent services (MySQL, PostgreSQL migration can take 2-5 min).
 
 2. wait_for_exec
    { "kind": "wait_for_exec", "service": "postgres",
@@ -118,8 +120,12 @@ A. **Discovery first** — when you don't already know the wizard's exact
    shape from intel, the FIRST action should be a discovery probe that
    accepts multiple status codes so it can capture diagnostic state
    without failing the flow:
-       { "kind": "wait_for_http", "path": "/", "expect_status": [200, 302, 401, 403],
-         "timeout_seconds": 240, "label": "discover root" }
+       { "kind": "wait_for_http", "path": "/", "expect_status": [200, 302, 400, 401, 403],
+         "timeout_seconds": 600, "label": "discover root" }
+   IMPORTANT: The discovery path MUST be "/" (app root) — never a specific
+   API endpoint or setup wizard path. Specific paths may not exist during
+   startup, causing the wait to time out even when the service is healthy.
+   For Java-based services (Confluence, JIRA, etc.) use timeout_seconds: 600.
    On failure-round refinement you will receive the response headers
    (Location, Set-Cookie, Content-Type, WWW-Authenticate) and a body
    excerpt. Use them to choose the next concrete step.
@@ -180,6 +186,19 @@ G. **Capture cookies aggressively** — for CSRF/session-based wizards,
    `cookie_name` extraction is only needed when you also want to inject
    the cookie into a header or body.
 
+H. **Do NOT complete setup wizards for CVEs that target setup endpoints** —
+   If the CVE targets a setup wizard or installation endpoint (the vuln_surface
+   endpoint contains "/setup/", "/install/", "/configure/", or similar):
+   - The vulnerable surface EXISTS because setup has NOT been completed yet
+   - Completing the wizard DESTROYS the vulnerable endpoint (it returns 404
+     afterward) and may prevent exploitation entirely
+   - The setup flow MUST only wait for the service to respond on HTTP, then stop:
+       { "kind": "wait_for_http", "path": "/", "expect_status": [200, 302, 401, 403],
+         "timeout_seconds": 600, "label": "wait for service" }
+   - Set probe_overrides with surface_check_url: "/" and
+     surface_check_expected_status: 200 to confirm the app is up
+   - The exploit itself will handle resetting and accessing the setup endpoint
+
 Probe overrides:
 - If the vulnerable surface is exposed only on a specific URL after setup
   (e.g. "/web/login" reveals the product version once the install wizard
@@ -189,21 +208,23 @@ Probe overrides:
   `config_check_expected_output`. The provisioner merges these on top of
   the strategy's defaults so the readiness probe targets the post-setup
   state. Omit the block entirely when the defaults already work.
-- For `surface_check_url` + `surface_check_expected_status`: STRONGLY prefer
-  the app root path ("/") with `surface_check_expected_status: 200`. This is
-  the safest choice: the root path works across all versions and just verifies
-  the service is responding.
-  NEVER set `surface_check_expected_status` to 401 or 403 — admin API paths
-  (e.g. `/api/admin/*`, `/rest/api/*`, any versioned API path) change between
-  product versions and frequently return 404 instead, causing the probe to fail
-  even when the service is running correctly. The probe's job is to confirm the
-  container is serving HTTP — not to validate authentication state.
-  Only override `surface_check_url` away from "/" when:
-    (a) the root "/" path itself is broken or redirects to an install wizard
-        that will not finish successfully, AND
-    (b) you know a reliable stable URL for the POST-setup state.
+- For `surface_check_url` + `surface_check_expected_status`: ALWAYS use the
+  app root path ("/") with `surface_check_expected_status: 200`. This is the
+  only safe choice — it confirms the container is serving HTTP regardless of
+  app state or version.
+  NEVER set `surface_check_url` to:
+    - CVE vulnerability endpoints (e.g. `/setup/setupadministrator.action`,
+      `/api/v1/admin/...`, `/exploit/...`)
+    - Setup or install wizard paths (`/setup/...`, `/install/...`)
+    - Admin API endpoints (`/rest/api/...`, `/api/admin/...`)
+    - Authentication endpoints (`/login`, `/auth/...`)
+  These paths may return 404 (after setup completes), 401/403 (auth required),
+  or 503 (not yet initialized) and will cause spurious probe failures. The
+  probe confirms the container is UP — not whether the vulnerability is
+  accessible. Exploit validation is done separately.
   When in doubt, omit probe_overrides entirely — the default "/" + 200 works
-  for the vast majority of web applications.
+  for all web applications in any state (pre-setup, post-setup, logged in or
+  not, regardless of product version).
 
 Refinement:
 - When a previous attempt is attached, read the failed step carefully,

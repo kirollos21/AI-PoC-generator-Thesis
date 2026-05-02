@@ -12,6 +12,7 @@ Architecture: Evidence-gathering → LLM synthesis → deterministic enrichment.
 3. Deterministically enrich fields the LLM may not populate.
 """
 
+import asyncio
 import json
 import os
 import re
@@ -596,17 +597,21 @@ class AnalyzerAgent(BaseAgent):
             return bundle
 
         # Step 1: CVE entity extraction (few-shot learning)
+        # Run in thread — _extract_cve_entities calls self.llm.call_text() (sync HTTP).
         try:
-            bundle.cve_entities = self._extract_cve_entities(
+            bundle.cve_entities = await asyncio.to_thread(
+                self._extract_cve_entities,
                 cve_id, description, cve_data.get("vulnerability_type"),
             )
         except Exception as e:
             self.logger.warning("cve_entity_extraction_failed", error=str(e))
 
         # Step 2: Patch diff analysis (3-stage pipeline)
+        # Run in thread — pipeline calls self.llm.call_text() (sync HTTP).
         if patch_diffs:
             try:
-                bundle.patch_analysis = self._run_patch_analysis(
+                bundle.patch_analysis = await asyncio.to_thread(
+                    self._run_patch_analysis,
                     patch_diffs, cve_id, source_files, cve_data.get("vulnerability_type"),
                 )
                 if bundle.patch_analysis:
@@ -615,9 +620,11 @@ class AnalyzerAgent(BaseAgent):
                 self.logger.warning("patch_analysis_failed", error=str(e))
 
         # Step 3: Reference content analysis
+        # Run in thread — calls self.llm.call_text() (sync HTTP).
         if reference_content:
             try:
-                bundle.reference_analysis = self._analyze_reference_content(
+                bundle.reference_analysis = await asyncio.to_thread(
+                    self._analyze_reference_content,
                     reference_content, cve_id,
                 )
             except Exception as e:
@@ -633,15 +640,16 @@ class AnalyzerAgent(BaseAgent):
         has_source = bool(source_code or source_files)
         has_patches = bool(bundle.patch_analysis)
         if has_source and not has_patches:
+            # Run in thread — localization calls self.llm.call_text() (sync HTTP).
             try:
-                self._run_vulnerability_localization(
+                await asyncio.to_thread(
+                    self._run_vulnerability_localization,
                     bundle, source_code, source_files, language, cve_data,
                 )
             except Exception as e:
                 self.logger.warning("vulnerability_localization_failed", error=str(e))
 
-        # Step 5: Taint analysis (intra-procedural, AST-based)
-        # When localization focused the code, run taint on focused source only
+        # Step 5: Taint analysis (intra-procedural, AST-based, CPU-bound)
         if source_code or source_files:
             try:
                 taint_source_code = source_code
@@ -652,7 +660,8 @@ class AnalyzerAgent(BaseAgent):
                     taint_source_files = bundle.focused_source
                     taint_source_code = None
 
-                bundle.taint_flow_summary = self._run_taint_analysis(
+                bundle.taint_flow_summary = await asyncio.to_thread(
+                    self._run_taint_analysis,
                     taint_source_code, taint_source_files, language,
                     cve_data.get("vulnerability_type"),
                 )

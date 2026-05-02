@@ -104,6 +104,7 @@ class Provisioner:
         analysis: Optional[dict] = None,
         scraping: Optional[dict] = None,
         budget: Optional[ProvisionBudget] = None,
+        progress_cb=None,
     ) -> EnvironmentHandle:
         """
         Provision an environment for the given CVE.
@@ -113,6 +114,7 @@ class Provisioner:
         """
         budget = budget or self._build_budget()
         started_at = budget.started_at
+        _emit = progress_cb or (lambda *a, **kw: None)
 
         self.logger.info(
             "provisioning_started",
@@ -137,6 +139,8 @@ class Provisioner:
         self.compose_runtime.ensure_network(network, labels=labels)
 
         # 1. Gather intel (counts 1 LLM call if LLM available).
+        _emit("Gathering CVE environment intel...", "info")
+
         def _tick_llm():
             budget.record_llm_call()
 
@@ -150,6 +154,8 @@ class Provisioner:
 
         # 2. Strategy order
         strategy_order = self._resolve_strategy_order(intel)
+        strategy_names = [s.value for s in strategy_order]
+        _emit(f"Strategy order: {' → '.join(strategy_names)}", "info")
 
         history: list[AttemptOutcome] = []
         skipped_strategies: list[dict] = []  # strategies that produced no spec; each {strategy, reason}
@@ -215,6 +221,12 @@ class Provisioner:
                 current_strategy_idx += 1
                 continue
 
+            attempt_num = budget.attempts_made + 1
+            _emit(
+                f"[Attempt {attempt_num}] Trying strategy: {strategy_name.value}",
+                "info",
+            )
+
             # Build (or refine) spec
             previous_spec = history[-1].spec if history else None
             previous_logs = history[-1].container_logs if history else {}
@@ -263,6 +275,10 @@ class Provisioner:
                     cve_id=cve_id,
                     reason=skip_reason,
                 )
+                _emit(
+                    f"Strategy {strategy_name.value} skipped: {skip_reason}",
+                    "warning",
+                )
                 current_strategy_idx += 1
                 continue
 
@@ -273,6 +289,7 @@ class Provisioner:
                 network=network,
                 budget=budget,
                 prior_attempts=history,
+                progress_cb=progress_cb,
             )
             history.append(outcome)
 
@@ -284,6 +301,11 @@ class Provisioner:
                     strategy=strategy_name.value,
                     attempt=budget.attempts_made,
                     wallclock=round(budget.wallclock_elapsed(), 1),
+                )
+                _emit(
+                    f"Environment ready via {strategy_name.value} "
+                    f"(took {round(budget.wallclock_elapsed(), 0):.0f}s)",
+                    "success",
                 )
                 self._maybe_commit_artifact_cache(spec=spec, labels=labels)
                 return self._success_handle(
@@ -326,6 +348,11 @@ class Provisioner:
                 failure_type=diagnosis.failure_type.value,
                 escalate=diagnosis.should_escalate_strategy,
             )
+            _emit(
+                f"Attempt failed ({diagnosis.failure_type.value})"
+                + (f": {diagnosis.error_summary[:120]}" if diagnosis.error_summary else ""),
+                "warning",
+            )
 
             # Tear down the failed compose so we don't leak containers.
             try:
@@ -339,9 +366,12 @@ class Provisioner:
                     if diagnosis.next_strategy not in strategy_order:
                         strategy_order.append(diagnosis.next_strategy)
                     current_strategy_idx = strategy_order.index(diagnosis.next_strategy)
+                    _emit(f"Escalating to strategy: {diagnosis.next_strategy.value}", "info")
                 else:
                     current_strategy_idx += 1
                 budget.progress_scores = []  # re-arm plateau detection
+            else:
+                _emit(f"Refining {strategy_name.value} based on diagnosis", "info")
 
             # else: stay on the same strategy with refinement context
 
@@ -355,7 +385,9 @@ class Provisioner:
         network: str,
         budget: ProvisionBudget,
         prior_attempts: Optional[list[AttemptOutcome]] = None,
+        progress_cb=None,
     ) -> AttemptOutcome:
+        _emit = progress_cb or (lambda *a, **kw: None)
         attempt_id = uuid.uuid4().hex[:12]
 
         outcome = AttemptOutcome(
@@ -371,12 +403,14 @@ class Provisioner:
         )
         up_timeout = max(up_timeout, 60)
 
+        _emit("Starting containers (docker compose up)...", "info")
         try:
             run_result = self.compose_runtime.compose_up(
                 spec=spec,
                 timeout_seconds=up_timeout,
             )
         except Exception as e:
+            _emit(f"Container startup exception: {e}", "warning")
             outcome.hard_stderr = f"compose_up exception: {e}"
             outcome.progress_score = 0.0
             return outcome
@@ -391,8 +425,20 @@ class Provisioner:
         outcome.container_exit_codes = run_result.container_exit_codes
 
         if not run_result.success or not run_result.container_ids:
+            _emit(
+                f"Container startup failed (exit {run_result.exit_code})",
+                "warning",
+            )
             outcome.progress_score = 0.25 if run_result.container_ids else 0.0
             return outcome
+
+        container_count = len(run_result.container_ids)
+        _emit(
+            f"Container{'s' if container_count != 1 else ''} started "
+            f"({container_count} service{'s' if container_count != 1 else ''}, "
+            f"{run_result.duration_seconds:.0f}s)",
+            "info",
+        )
 
         # Setup flow (optional, LLM-driven). Runs between containers-up and
         # probe so the vulnerable surface actually exists when the probe
@@ -401,16 +447,23 @@ class Provisioner:
         self._maybe_run_setup_flow(
             outcome=outcome, spec=spec, intel=intel, network=network,
             budget=budget, prior_attempts=prior_attempts or [],
+            progress_cb=progress_cb,
         )
 
         # Probe
         outcome.probe_attempted = True
+        _emit("Probing target surface...", "info")
+
+        def _tick_llm():
+            budget.record_llm_call()
+
         try:
             probe = self.probe_runner.run(
                 spec=spec,
                 intel=intel,
                 workflow_network=network,
                 timeout_seconds=self.env_settings.probe_timeout,
+                budget_llm_call_cb=_tick_llm,
             )
         except Exception as e:
             probe = ProbeResult(passed=False, error_message=f"probe exception: {e}")
@@ -418,6 +471,19 @@ class Provisioner:
         outcome.probe_result = probe
         outcome.probe_success = probe.passed
         outcome.progress_score = self._compute_progress_score(run_result, probe)
+
+        if probe.passed:
+            _emit("Probe passed — target surface confirmed vulnerable", "success")
+        else:
+            details = probe.error_message or ""
+            reachability = "unreachable" if not probe.reachability_ok else (
+                "surface check failed" if not probe.surface_ok else "version mismatch"
+            )
+            _emit(
+                f"Probe failed ({reachability})"
+                + (f": {details[:120]}" if details else ""),
+                "warning",
+            )
 
         # Attach host port if we got one
         if run_result.primary_host_port:
@@ -435,6 +501,7 @@ class Provisioner:
         network: str,
         budget: ProvisionBudget,
         prior_attempts: list[AttemptOutcome],
+        progress_cb=None,
     ) -> None:
         """Run the LLM-driven setup flow (best-effort) and annotate the outcome.
 
@@ -446,6 +513,8 @@ class Provisioner:
         another round. Exceptions are swallowed — a broken setup flow must
         not crash the provisioner; the probe can still decide readiness.
         """
+        _emit = progress_cb or (lambda *a, **kw: None)
+
         if not getattr(self.env_settings, "enable_setup_flow", True):
             return
 
@@ -458,6 +527,7 @@ class Provisioner:
             outcome.setup_flow_skip_reason = "no_compose_services"
             return
 
+        _emit("Running application setup flow...", "info")
         intel_json = _intel_to_dict(intel)
 
         def _tick_llm():
@@ -523,6 +593,8 @@ class Provisioner:
                 budget_llm_call_cb=_tick_llm,
             )
 
+            round_label = "initial" if rounds == 0 else f"refinement {rounds}"
+            _emit(f"Setup flow {round_label} running...", "info")
             try:
                 report = self.setup_flow_executor.run(args)
             except Exception as e:
@@ -530,6 +602,7 @@ class Provisioner:
                     outcome.setup_flow_skip_reason = (
                         f"executor_exception: {type(e).__name__}: {e}"
                     )
+                    _emit(f"Setup flow skipped: {type(e).__name__}", "warning")
                     return
                 # Later rounds: bail out of the refinement loop but keep
                 # whatever we captured so far.
@@ -539,21 +612,35 @@ class Provisioner:
                 break
 
             rounds += 1
-            outcome.setup_flow_flow_history.append(
-                _summarize_report_for_history(report)
-            )
+            summary = _summarize_report_for_history(report)
+            outcome.setup_flow_flow_history.append(summary)
             last_report = report
 
             # Generator chose to skip (no hints, no network, empty actions,
             # generator failure) — nothing for us to refine.
             if not report.ran:
+                _emit("Setup flow skipped (no applicable steps)", "info")
                 break
             # Flow completed end-to-end.
             if report.completed:
+                step_count = summary.get("steps_total", "?")
+                _emit(f"Setup flow completed ({step_count} steps)", "success")
                 break
             # Plateau: same failed step kind + index across the window.
             if _stuck_at_same_step(outcome.setup_flow_flow_history, plateau_window):
+                failed_kind = summary.get("failed_step_kind", "unknown")
+                _emit(
+                    f"Setup flow plateau — stuck at step {summary.get('failed_step_index', '?')} "
+                    f"({failed_kind})",
+                    "warning",
+                )
                 break
+            failed_kind = summary.get("failed_step_kind", "unknown")
+            failed_idx = summary.get("failed_step_index", "?")
+            _emit(
+                f"Setup flow step {failed_idx} failed ({failed_kind}) — will refine",
+                "warning",
+            )
 
         outcome.setup_flow_refinements = max(0, rounds - 1)
 
