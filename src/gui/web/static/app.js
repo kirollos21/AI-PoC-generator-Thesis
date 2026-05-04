@@ -68,72 +68,175 @@ function cvssColor(score) {
   return '#4ade80';
 }
 
+/* ── Strategy name lookup ───────────────────────────────────── */
+const STRATEGY_NAMES = {
+  vulhub:         'Vulhub (curated vulnerable Docker images)',
+  poc_import:     'known public PoC image',
+  registry_image: 'Docker Hub registry pull',
+  source_build:   'building from source',
+  llm_synth:      'AI-generated Docker config',
+};
+const STRATEGY_SHORT = {
+  vulhub:         'Vulhub',
+  poc_import:     'PoC image',
+  registry_image: 'registry pull',
+  source_build:   'source build',
+  llm_synth:      'AI config',
+};
+
 /* ── Message humanizer ──────────────────────────────────────────
- * Translates terse internal pipeline messages into plain-English
- * descriptions a non-developer can read and understand.
+ * Translates internal pipeline messages into concise, actionable
+ * descriptions for a pentester running the assessment.
  * ───────────────────────────────────────────────────────────── */
 function humanizeMsg(msg) {
   if (!msg) return msg;
 
+  /* Exact matches — highest priority */
   const exact = {
-    'Connecting to Redis & database…': 'Connecting to Redis, PostgreSQL, and Docker infrastructure...',
-    'Starting scraper agent…': 'Starting CVE data collector (NVD, GitHub advisories, patch diffs)...',
-    'Starting analyzer agent…': 'Starting vulnerability analyzer...',
-    'Starting generator agent…': 'Starting agentic exploit engine...',
-    'Starting orchestrator…': 'Starting pipeline coordinator...',
-    'Starting validator & reporter…': 'Starting exploit validator and report writer...',
-    'All agents ready — starting workflow…': 'All pipeline agents online — beginning exploitation assessment',
-    'Pipeline starting…': 'Initializing pipeline...',
-    'Gathering CVE intelligence': 'Searching NVD, GitHub advisory databases, and public patch records for this CVE',
-    'CVE intelligence collected': 'CVE data collected — CVSS score, affected versions, and patch diffs retrieved',
-    'Analyzing attack surface': 'Analyzing source code patches, CWE data, and vulnerability description to map exploitable paths',
-    'Provisioning target environment': 'Deploying a Docker container running the vulnerable version of the affected software',
-    'Environment provisioning failed — see diagnostics': 'Could not deploy a vulnerable Docker target — check the diagnostics panel for details',
-    'Building exploit': 'Starting agentic exploit construction — Claude will iteratively probe the target and build a working PoC',
-    'Mapping attack surface…': 'Pre-scanning live HTTP endpoints on the target to seed the exploit agent',
+    // Boot-up
+    'Pipeline starting…':                'Launching exploit pipeline...',
+    'Starting pipeline…':                'Bringing up agents and infrastructure...',
+    'Connecting to Redis & database…':   'Connecting to Redis, PostgreSQL, and Docker daemon...',
+    'Starting scraper agent…':           'Initializing CVE intelligence scraper...',
+    'Starting analyzer agent…':          'Initializing vulnerability surface analyzer...',
+    'Starting generator agent…':         'Initializing autonomous exploit agent (Claude)...',
+    'Starting orchestrator…':            'Initializing pipeline orchestrator...',
+    'Starting validator & reporter…':    'Initializing exploit sandbox validator...',
+    'All agents ready — starting workflow…':
+      'All agents online — beginning exploitation assessment',
+
+    // Recon
+    'Gathering CVE intelligence':
+      'Fetching CVE data: NVD advisory, CVSS score, patch diffs, public references...',
+    'CVE intelligence collected':
+      'CVE data retrieved — CVSS score, CWE, affected versions, and patch diffs in hand',
+
+    // Analysis
+    'Analyzing attack surface':
+      'Studying patch diffs and vulnerability description to map exploitable code paths...',
+
+    // Environment provisioning
+    'Gathering CVE environment intel...':
+      'Determining the best Docker deployment strategy for this CVE...',
+    'Starting containers (docker compose up)...':
+      'Spinning up Docker containers for the vulnerable environment...',
+    'Running application setup flow...':
+      'Configuring the vulnerable application (auth, settings, seed data)...',
+    'Setup flow initial running...':
+      'Running initial application configuration steps...',
+    'Probing target surface...':
+      'Verifying the target is live and correctly exposes the vulnerability...',
+    'Probe passed — target surface confirmed vulnerable':
+      'Target verified — vulnerable endpoint is live and accepting requests',
+    'Provisioning target environment':
+      'Setting up a Docker container with the vulnerable software version...',
+    'Environment provisioning failed — see diagnostics':
+      'Could not deploy a vulnerable target — see the diagnostics panel for details',
+
+    // Exploit construction
+    'Building exploit':
+      'Starting autonomous exploit construction — Claude will iteratively probe the target',
+    'Mapping attack surface…':
+      'Pre-scanning live HTTP endpoints on the target to seed the exploit agent...',
     'Attack surface scan complete — no live routes yet (target may still be starting)':
-      'Initial endpoint scan found nothing yet — target container may still be starting up',
+      'No live endpoints found yet — target container may still be initializing',
     'Attack surface scan failed — agent will enumerate manually':
-      'Pre-scan failed — the exploit agent will discover endpoints autonomously',
+      'Pre-scan unavailable — exploit agent will discover endpoints through probing',
     'Exploit built — running in isolation':
-      'Exploit script written — launching it in a Docker sandbox to test against the vulnerable target',
-    'Exploit confirmed working': 'Exploitation confirmed — the vulnerability was successfully triggered',
+      'Exploit script written — running it in a Docker sandbox against the live target',
+    'Exploit complete — handing off to validator':
+      'Exploit submitted — handing off to the sandbox validator',
+
+    // Validation
+    'Exploit confirmed working':
+      'Exploitation confirmed — vulnerability was successfully triggered!',
     'Exploit did not succeed — analysing failure':
-      'Exploit did not trigger the vulnerability — analyzing the failure to improve the next attempt',
-    'Assessment complete': 'Assessment complete — generating final report',
+      'Exploit did not fire — analyzing the response to improve the next attempt...',
+
+    // Done
+    'Assessment complete': 'Assessment complete — compiling final report',
   };
   if (exact[msg]) return exact[msg];
 
-  // Prefix rewrites
+  /* ── Variable-content prefix / pattern rewrites ── */
+
+  // "Strategy order: vulhub → poc_import → registry_image → source_build → llm_synth"
+  if (msg.startsWith('Strategy order:')) {
+    const raw = msg.replace('Strategy order:', '').trim();
+    const parts = raw.split('→').map(s => STRATEGY_SHORT[s.trim()] || s.trim());
+    return `Deployment plan: will try ${parts.join(' → ')}`;
+  }
+
+  // "[Attempt N] Trying strategy: <name>"
+  const attemptM = msg.match(/^\[Attempt (\d+)\] Trying strategy: (\w+)/);
+  if (attemptM) {
+    const stratName = STRATEGY_NAMES[attemptM[2]] || attemptM[2];
+    return `Attempt ${attemptM[1]}: Deploying via ${stratName}`;
+  }
+
+  // "Container started (N service, Xs)"
+  const containerM = msg.match(/^Container started \((.+)\)/);
+  if (containerM) return `Container running — ${containerM[1]}`;
+
+  // "Setup flow completed (N steps)"
+  const setupM = msg.match(/^Setup flow completed \((\d+) steps?\)/);
+  if (setupM) return `Application configured — ${setupM[1]} setup step${setupM[1] === '1' ? '' : 's'} completed`;
+
+  // "Environment ready via <strategy> (took Xs)"
+  const envReadyM = msg.match(/^Environment ready via (\w+) \(took (.+)\)/);
+  if (envReadyM) {
+    const sn = STRATEGY_SHORT[envReadyM[1]] || envReadyM[1];
+    return `Vulnerable environment ready in ${envReadyM[2]} (deployed via ${sn})`;
+  }
+
+  // "Target environment ready at http://..."
+  if (msg.startsWith('Target environment ready'))
+    return msg.replace('Target environment ready', 'Vulnerable target deployed and ready');
+
+  // "NVD context ready[, N advisory references fetched]"
+  if (msg.startsWith('NVD context ready'))
+    return msg.replace('NVD context ready', 'NVD advisory data loaded');
+  if (msg.startsWith('NVD context unavailable'))
+    return 'NVD advisory unavailable — proceeding with existing CVE description';
+  if (msg.startsWith('NVD fetch failed'))
+    return 'NVD unreachable — proceeding without advisory text';
+
+  // "Fetching vulnerability context from NVD for CVE-..."
   if (msg.startsWith('Fetching vulnerability context from NVD for '))
     return msg.replace('Fetching vulnerability context from NVD for ', 'Fetching NVD advisory data for ');
-  if (msg.startsWith('NVD context ready'))
-    return msg.replace('NVD context ready', 'CVE advisory data loaded');
-  if (msg.startsWith('NVD context unavailable'))
-    return 'NVD advisory data unavailable — continuing with existing CVE description';
-  if (msg.startsWith('NVD fetch failed'))
-    return 'Could not reach NVD API — continuing without advisory text';
-  if (msg.startsWith('Attack surface mapped — '))
-    return 'Attack surface scan complete: ' + msg.replace('Attack surface mapped — ', '');
-  if (msg.startsWith('Attack surface mapped'))
-    return 'Attack surface analysis complete' + msg.slice('Attack surface mapped'.length);
-  if (msg.startsWith('Target environment ready'))
-    return msg.replace('Target environment ready', 'Vulnerable Docker target deployed and ready');
+
+  // "Attack surface mapped — Remote Code Execution ..."
+  if (msg.startsWith('Attack surface mapped — ')) {
+    const detail = msg.slice('Attack surface mapped — '.length);
+    if (detail.includes('live endpoint'))
+      return `Endpoint scan complete: ${detail}`;
+    return `Attack surface mapped — identified: ${detail}`;
+  }
+
+  // "Still working on <phase>…"  (heartbeat from watchdog)
   if (msg.startsWith('Still working on '))
-    return 'Heartbeat: ' + msg.replace('Still working on ', '') + ' still running';
+    return `Still running: ${msg.replace('Still working on ', '').replace(/…$/, '')} phase`;
+
+  // "Phase '...' timed out after Ns"
   if (msg.startsWith('Phase ') && msg.includes('timed out'))
-    return 'Timeout: ' + msg + ' — moving to report phase';
-  if (msg.startsWith('Pipeline failed:'))
-    return msg;
-  if (msg.startsWith('Step '))
-    return msg; // agent activity steps are already descriptive
+    return `Phase timeout — ${msg}`;
+
+  // "Step N: Probing GET http://host/path"  → strip the internal hostname
+  const probeM = msg.match(/^(Step \d+: Probing (?:GET|POST|PUT|DELETE|PATCH)) https?:\/\/[^/]+(\/\S*)$/);
+  if (probeM) return `${probeM[1]} ${probeM[2]}`;
+
+  // "Step N: Running exploit payload inside Docker container"
+  // "Step N: Scanning live HTTP endpoints..."  → already human-readable
+  if (msg.match(/^Step \d+:/)) return msg;
+
+  // "Exploit agent active — iteration N of M"
+  if (msg.startsWith('Exploit agent active')) return msg;
 
   return msg;
 }
 
-/* ── Milestone icon by level + content ─────────────────────────
- * Returns a short 1–2 char symbol used as a visual anchor in the
- * milestone feed to help users scan for important events quickly.
+/* ── Milestone icon by level + message content ──────────────────
+ * One-char visual anchor that lets a pentester scan the feed fast.
  * ───────────────────────────────────────────────────────────── */
 function milestoneIcon(ev) {
   if (!ev) return '·';
@@ -141,20 +244,43 @@ function milestoneIcon(ev) {
   if (ev.level === 'success') return '✓';
   if (ev.level === 'error')   return '✗';
   if (ev.level === 'warning') return '!';
-  // Info-level: pick icon by content category
-  if (msg.includes('step ') || msg.includes('iteration') || msg.includes('payload') || msg.includes('probing'))
-    return '⚡';
-  if (msg.includes('nvd') || msg.includes('advisory') || msg.includes('cve data'))
-    return '◎';
-  if (msg.includes('endpoint') || msg.includes('route') || msg.includes('attack surface'))
-    return '⊡';
-  if (msg.includes('docker') || msg.includes('container') || msg.includes('environment') || msg.includes('target'))
-    return '⊞';
-  if (msg.includes('exploit') || msg.includes('payload') || msg.includes('agent'))
-    return '⚡';
-  if (msg.includes('connecting') || msg.includes('starting') || msg.includes('initializing') || msg.includes('online'))
+  // Startup / connectivity
+  if (msg.includes('launching') || msg.includes('bringing up') || msg.includes('connecting'))
     return '◌';
-  if (msg.includes('heartbeat') || msg.includes('still'))
+  if (msg.includes('initializing') || msg.includes('agents online') || msg.includes('all agents'))
+    return '◌';
+  // CVE intelligence
+  if (msg.includes('nvd') || msg.includes('advisory') || msg.includes('cve data') || msg.includes('fetching cve'))
+    return '◎';
+  // Static analysis
+  if (msg.includes('patch diff') || msg.includes('attack surface map') || msg.includes('code path') || msg.includes('studying'))
+    return '⊡';
+  if (msg.includes('attack surface mapped') || msg.includes('surface mapped') || msg.includes('endpoint scan'))
+    return '⊡';
+  // Environment / Docker
+  if (msg.includes('deployment plan') || msg.includes('attempt') && msg.includes('deploying'))
+    return '⊞';
+  if (msg.includes('container') || msg.includes('spinning up') || msg.includes('docker'))
+    return '⊞';
+  if (msg.includes('configuring') || msg.includes('setup step') || msg.includes('configured'))
+    return '⊞';
+  if (msg.includes('vulnerable environment') || msg.includes('vulnerable target') || msg.includes('target deployed'))
+    return '⊞';
+  if (msg.includes('determining') || msg.includes('deployment strategy') || msg.includes('docker deployment'))
+    return '⊞';
+  if (msg.includes('target verified') || msg.includes('endpoint is live'))
+    return '⊞';
+  // Exploit construction
+  if (msg.includes('autonomous exploit') || msg.includes('exploit construction'))
+    return '⚡';
+  if (msg.includes('step ') || msg.includes('probing') || msg.includes('payload') || msg.includes('sandbox'))
+    return '⚡';
+  if (msg.includes('pre-scan') || msg.includes('live http'))
+    return '⊡';
+  if (msg.includes('iteration') || msg.includes('exploit agent active'))
+    return '⚡';
+  // Heartbeat
+  if (msg.includes('still running'))
     return '·';
   return '→';
 }

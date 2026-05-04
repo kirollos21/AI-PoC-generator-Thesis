@@ -416,10 +416,7 @@
         <!-- Activity -->
         <div class="card">
           <div class="flex items-center justify-between mb-3">
-            <div>
-              <div class="card-title" style="margin-bottom:2px">Pipeline Activity</div>
-              <div style="font-size:11px;color:var(--text-muted)">What the system is doing, in plain English</div>
-            </div>
+            <div class="card-title" style="margin-bottom:0">Pipeline Activity</div>
             <button class="btn btn-ghost btn-sm" @click="showRaw = !showRaw">
               <span x-text="showRaw ? 'Hide raw' : 'Raw events'"></span>
             </button>
@@ -495,15 +492,23 @@
             <div class="insight-head">
               <span class="insight-icon">⊡</span> Attack Surface
             </div>
+            <!-- Vuln type — plain text, not a badge (can be long) -->
             <div class="insight-row" x-show="liveData.analysis?.vulnerability_type">
               <span class="label">Type</span>
-              <span class="value">
-                <span class="badge badge-purple" x-text="liveData.analysis?.vulnerability_type"></span>
-              </span>
+              <span class="value" style="color:var(--accent-2);font-size:12px;font-weight:600"
+                x-text="liveData.analysis?.vulnerability_type"></span>
             </div>
-            <div class="insight-row" x-show="liveData.analysis?.vulnerable_parameter">
-              <span class="label">Param</span>
-              <span class="value mono" x-text="liveData.analysis?.vulnerable_parameter"></span>
+            <!-- Vulnerable parameter — expandable since it can be very long -->
+            <div x-show="liveData.analysis?.vulnerable_parameter" x-data="{ paramExp: false }">
+              <div class="insight-row">
+                <span class="label">Vuln param</span>
+                <span class="value mono" style="font-size:10.5px"
+                  x-text="paramExp ? liveData.analysis?.vulnerable_parameter : (liveData.analysis?.vulnerable_parameter || '').slice(0, 55) + ((liveData.analysis?.vulnerable_parameter || '').length > 55 ? '…' : '')"></span>
+              </div>
+              <button class="insight-more-btn"
+                x-show="(liveData.analysis?.vulnerable_parameter || '').length > 55"
+                @click="paramExp = !paramExp"
+                x-text="paramExp ? 'Collapse' : 'Show full'"></button>
             </div>
             <div class="insight-row" x-show="liveData.analysis?.entry_points_total">
               <span class="label">Entry pts</span>
@@ -521,11 +526,16 @@
                   x-text="liveData.analysis?.patch_completeness"></span>
               </span>
             </div>
-            <!-- Exploit strategy hint -->
-            <div x-show="liveData.analysis?.exploit_strategy" style="margin-top:8px">
-              <div style="font-size:9.5px;color:var(--text-faint);text-transform:uppercase;letter-spacing:0.1em;margin-bottom:4px;font-weight:700">Strategy hint</div>
-              <p style="font-size:11px;color:var(--text-secondary);line-height:1.45;margin:0"
-                 x-text="(liveData.analysis?.exploit_strategy || '').slice(0, 120) + ((liveData.analysis?.exploit_strategy || '').length > 120 ? '…' : '')"></p>
+            <!-- Agent's planned exploit approach -->
+            <div x-show="liveData.analysis?.exploit_strategy" x-data="{ stratExp: false }" style="margin-top:8px">
+              <div style="font-size:9.5px;color:var(--text-faint);text-transform:uppercase;letter-spacing:0.1em;margin-bottom:4px;font-weight:700">Planned approach</div>
+              <p class="insight-desc" :class="stratExp ? '' : 'clamped'"
+                 style="margin:0"
+                 x-text="liveData.analysis?.exploit_strategy"></p>
+              <button class="insight-more-btn"
+                x-show="(liveData.analysis?.exploit_strategy || '').length > 100"
+                @click="stratExp = !stratExp"
+                x-text="stratExp ? 'Collapse' : 'Show more'"></button>
             </div>
           </div>
 
