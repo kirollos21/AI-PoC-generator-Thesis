@@ -69,9 +69,24 @@ For path_traversal success=true, you MUST see actual file content (e.g., lines f
 like "root:x:0:0:root:/root:/bin/bash") in the response body — not just an error message
 acknowledging the format string.
 
+⚠ SPECIAL CASE — Authentication bypass / unauthorized account creation / privilege escalation:
+For exploits where success means CREATING or MODIFYING credentials or access control state
+(broken access control, privilege escalation, unauthenticated admin creation, auth bypass),
+the success indicator is the VERIFICATION STEP output — not the attack request itself:
+  - A successful login with the newly created credentials (server redirects to dashboard/home,
+    returns a session cookie, or returns the authenticated user profile)
+  - Access to a privileged resource (admin panel, protected API endpoint) using the new account
+  - A server response confirming the account/privilege exists (JSON with user role, welcome page)
+  Look for: "dashboard", "admin", "authenticated", session cookie headers, user profile content,
+  or any response that confirms the target system accepted the created/escalated credentials.
+  A self-reported "[+] SUCCESS" after a 302 redirect to the login dashboard IS valid evidence
+  when the redirect URL or response body confirms authentication, because the target system
+  produced that redirect — the exploit script cannot fabricate a 302 from the server.
+
 ⚠ IMPORTANT: strings the exploit script printed about ITSELF — "EXPLOITATION SUCCESSFUL",
-"SUCCESS", "EXPLOITED", "PWNED", "Vulnerable", "[+] SUCCESS" — are NOT evidence of success.
-They only mean the exploit's own detection logic fired, which may be wrong or over-optimistic.
+"SUCCESS", "EXPLOITED", "PWNED", "Vulnerable", "[+] SUCCESS" — are NOT evidence of success
+UNLESS they are accompanied by actual server-produced output (redirect URL with dashboard/admin,
+response body with user data, session cookie in response headers, etc.).
 You MUST find actual server/system output to call it a success.
 
 Your analysis should:
@@ -98,8 +113,11 @@ Output your analysis as JSON with the following structure:
 
 Key definitions:
 - "success": true ONLY when stdout/stderr contains actual data that the TARGET system produced
-  (file contents, database rows, command output, reflected payload, internal service response, etc.).
-  See "Critical guidance on exit codes" above — self-reported strings are never sufficient.
+  (file contents, database rows, command output, reflected payload, internal service response,
+  authenticated session confirmation, admin access response, etc.).
+  See "Critical guidance on exit codes" above — purely self-reported strings without any
+  server-produced evidence are never sufficient. However, server-produced output (redirect URLs,
+  response bodies, cookie headers) combined with a self-reported message IS sufficient.
 - "code_correctness": true when the exploit code implements the correct attack technique for
   the vulnerability type, even if the target was unreachable.
 - "failure_type": classify WHY the exploit failed —

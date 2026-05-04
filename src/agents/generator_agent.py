@@ -633,6 +633,7 @@ class GeneratorAgent(BaseAgent):
         analysis = message.payload.get("analysis")
         target_url = message.payload.get("target_url", "http://localhost:8080")
         workflow_id = message.payload.get("workflow_id")
+        gui_run_id = message.payload.get("gui_run_id")
         env_handle = message.payload.get("environment_handle") or {}
         workflow_network = env_handle.get("workflow_network_name")
 
@@ -683,6 +684,7 @@ class GeneratorAgent(BaseAgent):
                         target_url=target_url,
                         analysis=analysis,
                         workflow_id=workflow_id,
+                        gui_run_id=gui_run_id,
                     )
 
                     if result.get("exploit") and result["exploit"].get("code"):
@@ -847,6 +849,7 @@ class GeneratorAgent(BaseAgent):
         """
         cve_id = message.payload.get("cve_id")
         workflow_id = message.payload.get("workflow_id")
+        gui_run_id = message.payload.get("gui_run_id")
         previous_exploit = message.payload.get("previous_exploit")
         validation_feedback = message.payload.get("validation_feedback", {})
         iteration = message.payload.get("iteration", 1)
@@ -1150,6 +1153,7 @@ class GeneratorAgent(BaseAgent):
                         technique_blacklist=technique_blacklist if isinstance(technique_blacklist, list) else [],
                         prior_reconnaissance=prior_reconn,
                         workflow_id=workflow_id,
+                        gui_run_id=gui_run_id,
                     )
 
                     if result.get("exploit") and result["exploit"].get("code"):

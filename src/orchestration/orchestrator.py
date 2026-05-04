@@ -1112,6 +1112,9 @@ class Orchestrator(BaseAgent):
             }
             if env_handle:
                 gen_payload["environment_handle"] = env_handle
+            gui_run_id = state_machine.context.metadata.get("gui_run_id")
+            if gui_run_id:
+                gen_payload["gui_run_id"] = gui_run_id
             request = create_request(
                 sender=self.agent_id,
                 recipient=generator.agent_id,
@@ -1598,6 +1601,9 @@ class Orchestrator(BaseAgent):
         env_handle = state_machine.context.metadata.get("environment_handle")
         if env_handle:
             refinement_payload["environment_handle"] = env_handle
+        gui_run_id = state_machine.context.metadata.get("gui_run_id")
+        if gui_run_id:
+            refinement_payload["gui_run_id"] = gui_run_id
 
         # Compute and store dimensional score for plateau detection
         tool_history = (

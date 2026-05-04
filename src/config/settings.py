@@ -300,6 +300,15 @@ class AgentSettings(BaseSettings):
         default=600,
         description="Total timeout (seconds) for one agentic session",
     )
+    agentic_model: Optional[str] = Field(
+        default=None,
+        description=(
+            "Anthropic model ID for the agentic inner loop. "
+            "Falls back to LLM_ANTHROPIC_MODEL env var, then claude-sonnet-4-6. "
+            "Use a capable model (sonnet or opus) — haiku lacks the multi-step "
+            "reasoning required for complex exploit chains."
+        ),
+    )
 
     # Observability
     enable_langsmith: bool = Field(default=False, description="Enable LangSmith tracing")

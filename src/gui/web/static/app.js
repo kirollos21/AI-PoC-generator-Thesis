@@ -68,6 +68,97 @@ function cvssColor(score) {
   return '#4ade80';
 }
 
+/* ── Message humanizer ──────────────────────────────────────────
+ * Translates terse internal pipeline messages into plain-English
+ * descriptions a non-developer can read and understand.
+ * ───────────────────────────────────────────────────────────── */
+function humanizeMsg(msg) {
+  if (!msg) return msg;
+
+  const exact = {
+    'Connecting to Redis & database…': 'Connecting to Redis, PostgreSQL, and Docker infrastructure...',
+    'Starting scraper agent…': 'Starting CVE data collector (NVD, GitHub advisories, patch diffs)...',
+    'Starting analyzer agent…': 'Starting vulnerability analyzer...',
+    'Starting generator agent…': 'Starting agentic exploit engine...',
+    'Starting orchestrator…': 'Starting pipeline coordinator...',
+    'Starting validator & reporter…': 'Starting exploit validator and report writer...',
+    'All agents ready — starting workflow…': 'All pipeline agents online — beginning exploitation assessment',
+    'Pipeline starting…': 'Initializing pipeline...',
+    'Gathering CVE intelligence': 'Searching NVD, GitHub advisory databases, and public patch records for this CVE',
+    'CVE intelligence collected': 'CVE data collected — CVSS score, affected versions, and patch diffs retrieved',
+    'Analyzing attack surface': 'Analyzing source code patches, CWE data, and vulnerability description to map exploitable paths',
+    'Provisioning target environment': 'Deploying a Docker container running the vulnerable version of the affected software',
+    'Environment provisioning failed — see diagnostics': 'Could not deploy a vulnerable Docker target — check the diagnostics panel for details',
+    'Building exploit': 'Starting agentic exploit construction — Claude will iteratively probe the target and build a working PoC',
+    'Mapping attack surface…': 'Pre-scanning live HTTP endpoints on the target to seed the exploit agent',
+    'Attack surface scan complete — no live routes yet (target may still be starting)':
+      'Initial endpoint scan found nothing yet — target container may still be starting up',
+    'Attack surface scan failed — agent will enumerate manually':
+      'Pre-scan failed — the exploit agent will discover endpoints autonomously',
+    'Exploit built — running in isolation':
+      'Exploit script written — launching it in a Docker sandbox to test against the vulnerable target',
+    'Exploit confirmed working': 'Exploitation confirmed — the vulnerability was successfully triggered',
+    'Exploit did not succeed — analysing failure':
+      'Exploit did not trigger the vulnerability — analyzing the failure to improve the next attempt',
+    'Assessment complete': 'Assessment complete — generating final report',
+  };
+  if (exact[msg]) return exact[msg];
+
+  // Prefix rewrites
+  if (msg.startsWith('Fetching vulnerability context from NVD for '))
+    return msg.replace('Fetching vulnerability context from NVD for ', 'Fetching NVD advisory data for ');
+  if (msg.startsWith('NVD context ready'))
+    return msg.replace('NVD context ready', 'CVE advisory data loaded');
+  if (msg.startsWith('NVD context unavailable'))
+    return 'NVD advisory data unavailable — continuing with existing CVE description';
+  if (msg.startsWith('NVD fetch failed'))
+    return 'Could not reach NVD API — continuing without advisory text';
+  if (msg.startsWith('Attack surface mapped — '))
+    return 'Attack surface scan complete: ' + msg.replace('Attack surface mapped — ', '');
+  if (msg.startsWith('Attack surface mapped'))
+    return 'Attack surface analysis complete' + msg.slice('Attack surface mapped'.length);
+  if (msg.startsWith('Target environment ready'))
+    return msg.replace('Target environment ready', 'Vulnerable Docker target deployed and ready');
+  if (msg.startsWith('Still working on '))
+    return 'Heartbeat: ' + msg.replace('Still working on ', '') + ' still running';
+  if (msg.startsWith('Phase ') && msg.includes('timed out'))
+    return 'Timeout: ' + msg + ' — moving to report phase';
+  if (msg.startsWith('Pipeline failed:'))
+    return msg;
+  if (msg.startsWith('Step '))
+    return msg; // agent activity steps are already descriptive
+
+  return msg;
+}
+
+/* ── Milestone icon by level + content ─────────────────────────
+ * Returns a short 1–2 char symbol used as a visual anchor in the
+ * milestone feed to help users scan for important events quickly.
+ * ───────────────────────────────────────────────────────────── */
+function milestoneIcon(ev) {
+  if (!ev) return '·';
+  const msg = (ev.message || '').toLowerCase();
+  if (ev.level === 'success') return '✓';
+  if (ev.level === 'error')   return '✗';
+  if (ev.level === 'warning') return '!';
+  // Info-level: pick icon by content category
+  if (msg.includes('step ') || msg.includes('iteration') || msg.includes('payload') || msg.includes('probing'))
+    return '⚡';
+  if (msg.includes('nvd') || msg.includes('advisory') || msg.includes('cve data'))
+    return '◎';
+  if (msg.includes('endpoint') || msg.includes('route') || msg.includes('attack surface'))
+    return '⊡';
+  if (msg.includes('docker') || msg.includes('container') || msg.includes('environment') || msg.includes('target'))
+    return '⊞';
+  if (msg.includes('exploit') || msg.includes('payload') || msg.includes('agent'))
+    return '⚡';
+  if (msg.includes('connecting') || msg.includes('starting') || msg.includes('initializing') || msg.includes('online'))
+    return '◌';
+  if (msg.includes('heartbeat') || msg.includes('still'))
+    return '·';
+  return '→';
+}
+
 function cvssClass(score) {
   const n = parseFloat(score);
   if (isNaN(n)) return 'cvss-unknown';
@@ -112,12 +203,12 @@ function phaseForState(state) {
 }
 
 const STAGES = [
-  { id: 'scraping',        label: 'Recon',     icon: '◎' },
-  { id: 'analyzing',       label: 'Analyze',   icon: '⊡' },
-  { id: 'provisioning_env',label: 'Provision', icon: '⊞' },
-  { id: 'generating',      label: 'Exploit',   icon: '⚡' },
-  { id: 'validating',      label: 'Validate',  icon: '✓' },
-  { id: 'reporting',       label: 'Report',    icon: '◈' },
+  { id: 'scraping',        label: 'Recon',       desc: 'NVD · patches · refs', icon: '◎' },
+  { id: 'analyzing',       label: 'Analysis',    desc: 'Attack surface map',    icon: '⊡' },
+  { id: 'provisioning_env',label: 'Environment', desc: 'Docker target',         icon: '⊞' },
+  { id: 'generating',      label: 'Exploit',     desc: 'Agentic loop',          icon: '⚡' },
+  { id: 'validating',      label: 'Validate',    desc: 'Run & verify',          icon: '✓' },
+  { id: 'reporting',       label: 'Report',      desc: 'Final assessment',      icon: '◈' },
 ];
 
 const STAGE_ORDER = STAGES.map(s => s.id);
@@ -487,6 +578,7 @@ function runView() {
       environment: null,
       exploit: null,
       validation: null,
+      generation_progress: null,
     },
     previewExploit: false,
     elapsedDisplay: '',
@@ -622,7 +714,18 @@ function runView() {
 
       if (ev.type === 'phase_started') {
         this.currentPhase = ev.phase;
-        this._addMilestone(ev.message || ev.phase, 'info', ev.timestamp);
+        // Use richer phase descriptions instead of bare phase names
+        const phaseDescriptions = {
+          'scraping':         'Reconnaissance — fetching CVE data from NVD, GitHub advisories, and patch databases',
+          'analyzing':        'Analysis — mapping the attack surface using patch diffs, source code, and CVE description',
+          'provisioning_env': 'Environment setup — deploying a Docker container with the vulnerable software version',
+          'generating':       'Exploit construction — Claude is now autonomously probing the target and building a PoC',
+          'validating':       'Validation — running the exploit in an isolated Docker sandbox against the live target',
+          'reporting':        'Report generation — compiling findings, evidence, and remediation guidance',
+          'initializing':     'Initializing all pipeline agents and infrastructure...',
+        };
+        const msg = phaseDescriptions[ev.phase] || ev.message || ev.phase;
+        this._addMilestone(msg, 'info', ev.timestamp);
         return;
       }
 
@@ -678,7 +781,9 @@ function runView() {
       const key = `${message}|${ts}`;
       if (this._seenMilestones.has(key)) return;
       this._seenMilestones.add(key);
-      this.events.push({ message, level, timestamp: ts });
+      const displayMessage = humanizeMsg(message);
+      const icon = milestoneIcon({ message: displayMessage, level });
+      this.events.push({ message, displayMessage, icon, level, timestamp: ts });
       if (this.events.length > 200) this.events.shift();
       this.$nextTick(() => {
         const feed = document.querySelector('.milestone-feed');

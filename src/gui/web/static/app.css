@@ -695,7 +695,7 @@ body::before {
   align-items: flex-start;
   gap: 0;
   margin-bottom: 28px;
-  padding: 14px 6px 4px;
+  padding: 14px 6px 12px;
   background: var(--bg-surface);
   border: 1px solid var(--border);
   border-radius: var(--radius);
@@ -825,11 +825,11 @@ body::before {
   padding: 4px 0;
   font-size: 12.5px;
 }
-.insight-row .label { color: var(--text-muted); flex-shrink: 0; }
+.insight-row .label { color: var(--text-muted); flex-shrink: 0; min-width: 72px; }
 .insight-row .value {
   color: var(--text-primary);
   font-weight: 500;
-  text-align: right;
+  text-align: left;
   word-break: break-word;
 }
 .insight-row .value.mono { font-family: 'JetBrains Mono', monospace; font-size: 11.5px; }
@@ -864,42 +864,149 @@ body::before {
 .milestone-feed {
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  max-height: 420px;
+  gap: 6px;
+  max-height: 480px;
   overflow-y: auto;
   padding-right: 4px;
 }
 
 .milestone-item {
-  display: flex;
-  align-items: flex-start;
-  gap: 10px;
-  padding: 10px 14px;
+  display: grid;
+  grid-template-columns: 20px 1fr auto;
+  align-items: baseline;
+  gap: 8px;
+  padding: 9px 12px;
   background: var(--bg-elevated);
   border-radius: 8px;
   border-left: 3px solid var(--border);
-  font-size: 13px;
-  animation: fadeIn 0.25s ease;
+  font-size: 12.5px;
+  animation: fadeIn 0.22s ease;
   position: relative;
 }
-.milestone-item.success { border-color: var(--green); background: linear-gradient(90deg, rgba(74,222,128,0.06), var(--bg-elevated) 60%); }
-.milestone-item.warning { border-color: var(--amber); background: linear-gradient(90deg, rgba(251,191,36,0.06), var(--bg-elevated) 60%); }
-.milestone-item.error   { border-color: var(--red);   background: linear-gradient(90deg, rgba(248,113,113,0.06), var(--bg-elevated) 60%); }
-.milestone-item.info    { border-color: var(--accent); background: linear-gradient(90deg, rgba(56,221,246,0.06), var(--bg-elevated) 60%); }
+.milestone-item.success {
+  border-color: var(--green);
+  background: linear-gradient(90deg, rgba(74,222,128,0.07), var(--bg-elevated) 55%);
+}
+.milestone-item.warning {
+  border-color: var(--amber);
+  background: linear-gradient(90deg, rgba(251,191,36,0.07), var(--bg-elevated) 55%);
+}
+.milestone-item.error {
+  border-color: var(--red);
+  background: linear-gradient(90deg, rgba(248,113,113,0.07), var(--bg-elevated) 55%);
+}
+.milestone-item.info {
+  border-color: rgba(56,221,246,0.4);
+  background: linear-gradient(90deg, rgba(56,221,246,0.05), var(--bg-elevated) 55%);
+}
 
 @keyframes fadeIn {
-  from { opacity: 0; transform: translateY(-4px); }
+  from { opacity: 0; transform: translateY(-3px); }
   to   { opacity: 1; transform: translateY(0); }
 }
 
-.milestone-msg { flex: 1; color: var(--text-primary); line-height: 1.4; }
+.milestone-icon {
+  font-size: 10px;
+  font-weight: 800;
+  line-height: 1;
+  padding-top: 1px;
+  font-family: 'JetBrains Mono', monospace;
+}
+.milestone-item.success .milestone-icon { color: var(--green); }
+.milestone-item.warning .milestone-icon { color: var(--amber); }
+.milestone-item.error   .milestone-icon { color: var(--red); }
+.milestone-item.info    .milestone-icon { color: var(--accent); opacity: 0.7; }
+
+.milestone-msg {
+  color: var(--text-primary);
+  line-height: 1.45;
+  font-size: 12.5px;
+}
 .milestone-time {
-  font-size: 11px;
+  font-size: 10.5px;
   color: var(--text-muted);
   white-space: nowrap;
   flex-shrink: 0;
   font-family: 'JetBrains Mono', monospace;
 }
+
+/* ── Insight description (expandable) ───────────────────────── */
+.insight-desc {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  line-height: 1.55;
+  margin: 8px 0 0;
+}
+.insight-desc.clamped {
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.insight-more-btn {
+  font-size: 10.5px;
+  color: var(--accent);
+  cursor: pointer;
+  background: none;
+  border: none;
+  padding: 3px 0 0;
+  font-family: inherit;
+  display: block;
+  opacity: 0.8;
+}
+.insight-more-btn:hover { opacity: 1; }
+
+/* ── Generation progress ─────────────────────────────────────── */
+.gen-progress { margin-top: 8px; }
+.gen-progress-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 10px;
+  color: var(--text-muted);
+  margin-bottom: 4px;
+}
+.gen-progress-bar {
+  height: 4px;
+  background: var(--bg-hover);
+  border-radius: 2px;
+  overflow: hidden;
+}
+.gen-progress-fill {
+  height: 100%;
+  background: var(--gradient-primary);
+  border-radius: 2px;
+  transition: width 1.2s ease;
+}
+
+/* ── Agent activity card (live exploit construction) ─────────── */
+.agent-activity-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.agent-activity-icon {
+  width: 22px; height: 22px;
+  border-radius: 5px;
+  background: var(--accent-2-dim);
+  color: var(--accent-2);
+  display: grid;
+  place-items: center;
+  font-size: 12px;
+}
+
+/* ── Stage timeline sub-description ─────────────────────────── */
+.stage-desc {
+  font-size: 9px;
+  color: var(--text-faint);
+  text-align: center;
+  margin-top: 2px;
+  line-height: 1.2;
+  max-width: 100px;
+}
+.stage.active .stage-desc { color: rgba(56,221,246,0.6); }
+.stage.done .stage-desc   { color: rgba(74,222,128,0.55); }
 
 /* ── Raw log pane ────────────────────────────────────────────── */
 .raw-log {

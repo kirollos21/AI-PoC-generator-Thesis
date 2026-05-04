@@ -307,7 +307,9 @@ class WorkflowStateMachine:
             self.context.environment_result = result
         elif transition == WorkflowTransition.GENERATE_SUCCESS:
             self.context.generation_result = result
-        elif transition == WorkflowTransition.VALIDATE_SUCCESS:
+        elif transition in (WorkflowTransition.VALIDATE_SUCCESS, WorkflowTransition.VALIDATE_FAILURE):
+            # Store validation result for both success and failure so the report
+            # always has evidence to show, even when the exploit didn't confirm.
             self.context.validation_result = result
         elif transition == WorkflowTransition.REPORT_SUCCESS:
             self.context.report_result = result

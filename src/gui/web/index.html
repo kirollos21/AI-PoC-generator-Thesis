@@ -1,0 +1,1487 @@
+<!DOCTYPE html>
+<html lang="en" x-data x-init="$store.app.init()">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>PoC Forge — CVE Exploitation Pipeline</title>
+
+<!-- Tailwind CSS CDN (dark mode via class) -->
+<script src="https://cdn.tailwindcss.com"></script>
+<!-- Alpine.js -->
+<script defer src="https://unpkg.com/alpinejs@3.x.x/dist/cdn.min.js"></script>
+<!-- Highlight.js -->
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/atom-one-dark.min.css">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/languages/python.min.js"></script>
+<!-- App styles -->
+<link rel="stylesheet" href="/static/app.css">
+<!-- App JS -->
+<script src="/static/app.js"></script>
+</head>
+<body>
+
+<div class="app-shell">
+
+  <!-- ── Topbar ─────────────────────────────────────────────── -->
+  <header class="topbar">
+    <div class="topbar-logo">
+      <span class="logo-mark" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M13 2 L4 13 h7 L9 22 L20 11 h-7 L13 2 z" fill="currentColor" stroke="none"/>
+        </svg>
+      </span>
+      <span class="logo-text">
+        <strong>PoC Forge</strong>
+        <small>CVE → exploit pipeline</small>
+      </span>
+    </div>
+    <nav class="topbar-nav">
+      <button class="nav-btn"
+        :class="{ active: $store.app.view === 'history' }"
+        @click="$store.app.go('/')">Runs</button>
+      <button class="nav-btn"
+        :class="{ active: $store.app.view === 'config' }"
+        @click="$store.app.go('/new')">+ New Run</button>
+      <button class="nav-btn"
+        :class="{ active: $store.app.view === 'settings' }"
+        @click="$store.app.go('/settings')" title="API keys & configuration">⚙ Settings</button>
+    </nav>
+  </header>
+
+  <!-- ── Views ──────────────────────────────────────────────── -->
+
+  <!-- History -->
+  <div class="page" x-show="$store.app.view === 'history'" x-data="historyView()" x-init="init()"
+    x-effect="$store.app.view !== 'history' && destroy()">
+    <div class="flex justify-between items-center mb-4">
+      <div>
+        <h1 class="page-title"><span class="title-accent"></span> Runs</h1>
+        <p class="text-sm text-muted" style="margin-top:4px">Autonomous CVE-to-exploit pipeline runs</p>
+      </div>
+      <button class="btn btn-primary" @click="$store.app.go('/new')">+ New Run</button>
+    </div>
+
+    <!-- Aggregate stats strip -->
+    <div x-show="!loading && runs.length > 0" class="stats-strip">
+      <div class="stat-card">
+        <div class="stat-label">Runs</div>
+        <div class="stat-value" x-text="stats.total"></div>
+        <div class="stat-sub" x-text="stats.lastSeen"></div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">Exploits confirmed</div>
+        <div class="stat-value success" x-text="stats.completed"></div>
+        <div class="stat-sub" x-text="stats.successRate + '% success'"></div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">Failed</div>
+        <div class="stat-value" :class="stats.failed > 0 ? '' : ''" x-text="stats.failed"
+          :style="stats.failed > 0 ? 'color:var(--red)' : ''"></div>
+        <div class="stat-sub">Inc. cancelled</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">Active</div>
+        <div class="stat-value accent" x-text="stats.running"></div>
+        <div class="stat-sub" x-show="stats.running" style="color:var(--accent)">
+          <span class="dot dot-blue" style="margin-right:5px"></span>in progress
+        </div>
+        <div class="stat-sub" x-show="!stats.running">Idle</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">Avg duration</div>
+        <div class="stat-value" x-text="stats.avgDuration"></div>
+        <div class="stat-sub">across completed runs</div>
+      </div>
+    </div>
+
+    <!-- ── Preflight health panel ── -->
+    <div x-show="!healthLoading">
+
+      <!-- All ready banner -->
+      <div x-show="health && health.ready" class="ready-banner">
+        <span style="font-size:18px">✓</span>
+        All systems ready — Docker, Redis, and API key are configured. You can launch a run.
+      </div>
+
+      <!-- Not ready banner + per-check cards -->
+      <div x-show="health && !health.ready">
+        <div class="not-ready-banner">
+          <span style="font-size:18px">⚠</span>
+          Some prerequisites are not met. Fix the issues below before starting a run.
+        </div>
+        <div class="health-grid">
+          <template x-for="check in healthChecks" :key="check.id">
+            <div class="health-item"
+              :class="check.ok ? 'ok' : (check.optional ? 'warn' : 'fail')">
+              <div class="health-icon" x-text="check.ok ? '✓' : (check.optional ? '○' : '✗')"
+                :style="'color:' + (check.ok ? 'var(--green)' : (check.optional ? 'var(--text-muted)' : 'var(--red)'))"></div>
+              <div style="flex:1;min-width:0">
+                <div class="health-label" x-text="check.label"></div>
+                <div class="health-detail" x-text="check.detail"></div>
+                <!-- Shell fix command -->
+                <div x-show="!check.ok && check.fix && check.fix !== 'settings' && check.fix !== 'db_setup'"
+                  class="health-fix" x-text="check.fix"></div>
+                <!-- Link to settings for API key issues -->
+                <div x-show="!check.ok && check.fix === 'settings'" style="margin-top:6px">
+                  <button class="btn btn-secondary btn-sm" @click="$store.app.go('/settings')">
+                    Go to Settings →
+                  </button>
+                </div>
+                <!-- DB setup button / spinner -->
+                <div x-show="!check.ok && check.fix === 'db_setup'" style="margin-top:8px">
+                  <!-- Running: show spinner + step text -->
+                  <div x-show="check.dbSetupState === 'running'"
+                    style="display:flex;align-items:center;gap:8px;font-size:12px;color:var(--accent)">
+                    <div class="spin" style="width:12px;height:12px;border:2px solid var(--accent-dim);border-top-color:var(--accent);border-radius:50%;flex-shrink:0"></div>
+                    <span x-text="health.database?.setup?.step || 'Setting up database…'"></span>
+                  </div>
+                  <!-- Idle / error: show button -->
+                  <div x-show="check.dbSetupState !== 'running'">
+                    <button class="btn btn-secondary btn-sm" @click="startDbSetup()">
+                      ▶ Setup Database
+                    </button>
+                    <div x-show="check.dbSetupState === 'error'" class="health-detail"
+                      style="color:var(--red);margin-top:4px" x-text="health.database?.setup?.error"></div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </template>
+        </div>
+      </div>
+
+      <!-- Could not reach server -->
+      <div x-show="!health" class="not-ready-banner" style="margin-bottom:20px">
+        <span style="font-size:18px">⚠</span>
+        Could not load health status. The server may still be starting.
+      </div>
+    </div>
+    <!-- health loading shimmer -->
+    <div x-show="healthLoading" style="margin-bottom:20px">
+      <div class="health-grid">
+        <template x-for="n in 4" :key="n">
+          <div class="card" style="display:flex;gap:10px;align-items:flex-start">
+            <div class="skel-line" style="width:18px;height:18px;border-radius:50%;flex-shrink:0"></div>
+            <div style="flex:1;display:flex;flex-direction:column;gap:6px">
+              <div class="skel-line" style="height:12px;width:80%"></div>
+              <div class="skel-line" style="height:10px;width:60%"></div>
+            </div>
+          </div>
+        </template>
+      </div>
+    </div>
+
+    <!-- Loading -->
+    <div x-show="loading" style="padding:40px;text-align:center;color:var(--text-muted)">
+      <div class="spin" style="display:inline-block;width:20px;height:20px;border:2px solid var(--border);border-top-color:var(--accent);border-radius:50%"></div>
+    </div>
+
+    <!-- Error -->
+    <div x-show="error && !loading" class="card" style="border-color:var(--red);color:var(--red)">
+      <span x-text="error"></span>
+    </div>
+
+    <!-- Empty state -->
+    <div x-show="!loading && !error && runs.length === 0" class="empty-state">
+      <div class="empty-icon">◎</div>
+      <div class="empty-title">No runs yet</div>
+      <p class="text-sm">Submit a CVE to get started.</p>
+      <button class="btn btn-primary mt-4" @click="$store.app.go('/new')">+ New Run</button>
+    </div>
+
+    <!-- Search bar -->
+    <div x-show="!loading && runs.length > 0" class="searchbar">
+      <svg width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"
+        style="color:var(--text-muted);flex-shrink:0">
+        <circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/>
+      </svg>
+      <input type="text" x-model="filter" placeholder="Filter by CVE, status, or vuln type…">
+      <span class="text-sm text-muted" x-show="filter" x-text="filteredRuns.length + ' / ' + runs.length"></span>
+    </div>
+
+    <!-- Run list -->
+    <div x-show="!loading && filteredRuns.length > 0" class="run-list">
+      <template x-for="run in filteredRuns" :key="run.run_id">
+        <div class="run-item" @click="openRun(run)">
+          <span class="badge" :class="badge(run).cls">
+            <span class="dot" :class="badge(run).dot"></span>
+            <span x-text="badge(run).label"></span>
+          </span>
+          <div style="min-width:0">
+            <div class="run-item-cve" x-text="run.cve_id"></div>
+            <div class="run-item-vuln" x-show="run.config?.llm_provider"
+              x-text="(run.config?.llm_provider || '') + (run.config?.anthropic_model ? ' · ' + run.config.anthropic_model : '')"></div>
+          </div>
+          <span class="badge badge-muted" x-show="run.config?.skip_validation">no-validate</span>
+          <div class="run-item-meta" x-text="fmtDuration(run.elapsed_seconds)"></div>
+          <div class="run-item-time" x-text="fmtTime(run.started_at)"></div>
+          <svg class="run-item-chev" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+            <path d="M9 18l6-6-6-6"/>
+          </svg>
+        </div>
+      </template>
+    </div>
+
+    <!-- No matches -->
+    <div x-show="!loading && filter && filteredRuns.length === 0 && runs.length > 0" class="empty-state">
+      <div class="empty-icon">∅</div>
+      <div class="empty-title">No runs match "<span x-text="filter"></span>"</div>
+      <button class="btn btn-secondary mt-4" @click="filter = ''">Clear filter</button>
+    </div>
+  </div>
+
+  <!-- Config panel -->
+  <template x-if="$store.app.view === 'config'">
+  <div class="page" x-data="configView()">
+    <div style="max-width:560px;margin:0 auto">
+      <h1 style="font-size:18px;font-weight:600;color:var(--text-primary);margin-bottom:20px">New Run</h1>
+
+      <div class="card mb-4">
+        <div class="card-title">Target</div>
+
+        <!-- CVE ID -->
+        <div class="form-group">
+          <label class="form-label">CVE ID <span>*</span></label>
+          <input class="form-input" x-model="form.cve_id"
+            placeholder="CVE-2023-22527"
+            @keydown.enter="submit()"
+            :style="form.cve_id && !cveValid ? 'border-color:var(--red)' : ''">
+          <div x-show="form.cve_id && !cveValid" class="form-hint" style="color:var(--red)">
+            Format must be CVE-YYYY-NNNNN
+          </div>
+        </div>
+
+        <!-- Target URL -->
+        <div class="form-group">
+          <label class="form-label">Target URL</label>
+          <input class="form-input" x-model="form.target_url" placeholder="http://localhost:8080">
+          <div class="form-hint">The HTTP endpoint the exploit will target.</div>
+        </div>
+
+        <!-- Timeout -->
+        <div class="form-group mb-0">
+          <label class="form-label">Timeout (seconds)</label>
+          <input class="form-input" type="number" x-model.number="form.timeout" min="60" max="7200">
+        </div>
+      </div>
+
+      <div class="card mb-4">
+        <div class="card-title">Model</div>
+
+        <!-- Provider -->
+        <div class="form-group">
+          <label class="form-label">LLM Provider</label>
+          <select class="form-select" x-model="form.llm_provider">
+            <option value="anthropic">Anthropic (Claude)</option>
+            <option value="openai">OpenAI (GPT)</option>
+          </select>
+        </div>
+
+        <!-- Anthropic model -->
+        <div class="form-group mb-0" x-show="form.llm_provider === 'anthropic'">
+          <label class="form-label">Model</label>
+          <select class="form-select" x-model="form.anthropic_model">
+            <option value="claude-sonnet-4-6">claude-sonnet-4-6 (recommended)</option>
+            <option value="claude-opus-4-7">claude-opus-4-7</option>
+            <option value="claude-haiku-4-5-20251001">claude-haiku-4-5 (fast)</option>
+            <option value="claude-3-5-sonnet-20241022">claude-3-5-sonnet-20241022</option>
+          </select>
+        </div>
+
+        <!-- OpenAI model -->
+        <div class="form-group mb-0" x-show="form.llm_provider === 'openai'">
+          <label class="form-label">Model</label>
+          <input class="form-input" x-model="form.openai_model" placeholder="gpt-4-turbo-preview">
+        </div>
+      </div>
+
+      <!-- Advanced -->
+      <div class="card mb-4">
+        <div class="collapsible-header" @click="showAdvanced = !showAdvanced">
+          <svg class="chevron" :class="{ open: showAdvanced }" viewBox="0 0 16 16" fill="currentColor">
+            <path d="M6 3l5 5-5 5" stroke="currentColor" stroke-width="1.5" fill="none"/>
+          </svg>
+          Advanced options
+        </div>
+        <div x-show="showAdvanced" x-transition>
+          <div class="divider"></div>
+          <div class="toggle-row">
+            <div>
+              <div class="toggle-label">Feedback loop</div>
+              <div class="toggle-hint">Iterative exploit refinement on validation failure</div>
+            </div>
+            <label class="toggle">
+              <input type="checkbox" x-model="form.enable_feedback_loop">
+              <div class="toggle-track"></div>
+              <div class="toggle-thumb"></div>
+            </label>
+          </div>
+          <div class="toggle-row">
+            <div>
+              <div class="toggle-label">Skip validation</div>
+              <div class="toggle-hint">Generate exploit without running it in Docker</div>
+            </div>
+            <label class="toggle">
+              <input type="checkbox" x-model="form.skip_validation">
+              <div class="toggle-track"></div>
+              <div class="toggle-thumb"></div>
+            </label>
+          </div>
+          <div class="divider"></div>
+          <div class="grid-2">
+            <div class="form-group mb-0">
+              <label class="form-label">Max refinement iterations</label>
+              <input class="form-input" type="number" x-model.number="form.max_refinement_iterations" min="1" max="10">
+            </div>
+            <div class="form-group mb-0">
+              <label class="form-label">Feedback max iterations</label>
+              <input class="form-input" type="number" x-model.number="form.feedback_max_iterations" min="1" max="10">
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Error -->
+      <div x-show="error" class="card mb-4" style="border-color:var(--red);color:var(--red)" x-text="error"></div>
+
+      <!-- Submit -->
+      <button class="btn btn-primary w-full" @click="submit()" :disabled="submitting || !cveValid">
+        <span x-show="submitting" class="spin" style="width:14px;height:14px;border:2px solid rgba(255,255,255,0.4);border-top-color:#fff;border-radius:50%"></span>
+        <span x-show="!submitting">Launch pipeline →</span>
+        <span x-show="submitting">Starting…</span>
+      </button>
+    </div>
+  </div>
+  </template>
+
+  <!-- Run view (live) -->
+  <template x-if="$store.app.view === 'run'">
+  <div class="page" x-data="runView()" x-init="init()">
+
+    <!-- Loading -->
+    <div x-show="loading" style="padding:40px;text-align:center;color:var(--text-muted)">
+      <div class="spin" style="display:inline-block;width:20px;height:20px;border:2px solid var(--border);border-top-color:var(--accent);border-radius:50%"></div>
+    </div>
+
+    <div x-show="!loading">
+
+      <!-- WS reconnection banner -->
+      <div x-show="wsStatus === 'reconnecting'"
+        style="background:var(--amber-dim);border:1px solid var(--amber);border-radius:6px;padding:8px 14px;margin-bottom:12px;display:flex;align-items:center;gap:8px;font-size:13px;color:var(--amber)">
+        <div class="spin" style="width:12px;height:12px;border:2px solid rgba(210,153,34,0.3);border-top-color:var(--amber);border-radius:50%;flex-shrink:0"></div>
+        Connection lost — reconnecting…
+      </div>
+
+      <!-- Header -->
+      <div class="flex items-center justify-between mb-4 flex-wrap gap-2">
+        <div class="flex items-center gap-3 flex-wrap">
+          <button class="btn btn-ghost" @click="$store.app.go('/')">← Runs</button>
+          <h1 class="page-title">
+            <span class="title-accent"></span>
+            <span class="text-mono" x-text="run?.cve_id || run_id"></span>
+          </h1>
+          <span class="badge badge-blue" x-show="!completed">
+            <span class="dot dot-blue"></span>Running
+          </span>
+          <span class="badge badge-green" x-show="completed && workflowState === 'completed'">
+            <span class="dot dot-green"></span>Done
+          </span>
+          <span class="badge badge-red" x-show="completed && workflowState === 'failed'">
+            <span class="dot dot-red"></span>Failed
+          </span>
+          <span class="badge badge-purple" x-show="liveData.exploit?.refinement_iteration > 0"
+            x-text="'refinement #' + liveData.exploit.refinement_iteration"></span>
+          <span class="text-sm text-muted text-mono" x-show="elapsedDisplay" x-text="elapsedDisplay"></span>
+        </div>
+        <div class="flex gap-2">
+          <button class="btn btn-secondary btn-sm" x-show="completed && workflowState === 'completed'"
+            @click="$store.app.go('/report/' + run_id)">View Report →</button>
+          <button class="btn btn-danger btn-sm" x-show="!completed" @click="cancelRun()">Cancel</button>
+        </div>
+      </div>
+
+      <!-- Stage timeline -->
+      <div class="stage-timeline mb-4">
+        <template x-for="stage in stages" :key="stage.id">
+          <div class="stage" :class="stageStatus(stage.id)">
+            <div class="stage-icon" x-text="stage.icon"></div>
+            <div class="stage-label" x-text="stage.label"></div>
+            <div class="stage-desc" x-show="stage.desc" x-text="stage.desc"></div>
+          </div>
+        </template>
+      </div>
+
+      <!-- Two-column: activity + insights/artifacts -->
+      <div class="run-layout">
+        <!-- Activity -->
+        <div class="card">
+          <div class="flex items-center justify-between mb-3">
+            <div>
+              <div class="card-title" style="margin-bottom:2px">Pipeline Activity</div>
+              <div style="font-size:11px;color:var(--text-muted)">What the system is doing, in plain English</div>
+            </div>
+            <button class="btn btn-ghost btn-sm" @click="showRaw = !showRaw">
+              <span x-text="showRaw ? 'Hide raw' : 'Raw events'"></span>
+            </button>
+          </div>
+
+          <div x-show="!showRaw" class="milestone-feed">
+            <div x-show="events.length === 0" style="text-align:center;color:var(--text-muted);padding:24px;font-size:13px">
+              Waiting for pipeline events…
+            </div>
+            <template x-for="(ev, i) in events" :key="i">
+              <div class="milestone-item" :class="ev.level">
+                <div class="milestone-icon" x-text="ev.icon || '→'"></div>
+                <div class="milestone-msg" x-text="ev.displayMessage || ev.message"></div>
+                <div class="milestone-time" x-text="fmtTimestamp(ev.timestamp)"></div>
+              </div>
+            </template>
+          </div>
+
+          <div x-show="showRaw" class="raw-log">
+            <template x-for="(ev, i) in rawLogs" :key="i">
+              <div><span style="color:var(--text-muted)" x-text="ev._ts + ' '"></span><span x-text="JSON.stringify(ev, null, 0)"></span></div>
+            </template>
+            <div x-show="rawLogs.length === 0" style="color:var(--text-muted)">No events yet.</div>
+          </div>
+        </div>
+
+        <!-- Insights side panel -->
+        <div class="insight-panel">
+
+          <!-- Vulnerability summary (after scraping) -->
+          <div class="insight-card" x-show="liveData.vulnerability">
+            <div class="insight-head">
+              <span class="insight-icon">◉</span> Target CVE
+            </div>
+            <div class="insight-row" x-show="liveData.vulnerability?.cvss_score">
+              <span class="label">Severity</span>
+              <span class="value">
+                <span class="cvss-chip" :class="cvssClass(liveData.vulnerability?.cvss_score)">
+                  <span class="cvss-val" x-text="liveData.vulnerability?.cvss_score"></span>
+                  <span x-text="(liveData.vulnerability?.severity || '').toLowerCase()"></span>
+                </span>
+              </span>
+            </div>
+            <div class="insight-row" x-show="liveData.vulnerability?.cwe_id && liveData.vulnerability?.cwe_id !== 'Unknown'">
+              <span class="label">CWE</span>
+              <span class="value mono" x-text="liveData.vulnerability?.cwe_id"></span>
+            </div>
+            <div class="insight-row" x-show="liveData.vulnerability?.affected_product">
+              <span class="label">Product</span>
+              <span class="value" x-text="[liveData.vulnerability?.affected_vendor, liveData.vulnerability?.affected_product].filter(v => v && v !== 'Unknown').join(' / ') || '—'"></span>
+            </div>
+            <div class="insight-row" x-show="(liveData.vulnerability?.affected_versions || []).length">
+              <span class="label">Versions</span>
+              <span class="value mono" style="font-size:11px"
+                x-text="(liveData.vulnerability?.affected_versions || []).slice(0, 3).join(', ')"></span>
+            </div>
+            <div class="insight-row" x-show="liveData.vulnerability?.patch_diffs_count">
+              <span class="label">Patches</span>
+              <span class="value" x-text="liveData.vulnerability?.patch_diffs_count + ' diff files found'"></span>
+            </div>
+            <div x-show="liveData.vulnerability?.description" x-data="{ descExpanded: false }">
+              <p class="insight-desc" :class="descExpanded ? '' : 'clamped'"
+                 x-text="liveData.vulnerability?.description"></p>
+              <button class="insight-more-btn"
+                x-show="(liveData.vulnerability?.description || '').length > 160"
+                @click="descExpanded = !descExpanded"
+                x-text="descExpanded ? 'Show less' : 'Show more…'"></button>
+            </div>
+          </div>
+
+          <!-- Analysis summary -->
+          <div class="insight-card" x-show="liveData.analysis">
+            <div class="insight-head">
+              <span class="insight-icon">⊡</span> Attack Surface
+            </div>
+            <div class="insight-row" x-show="liveData.analysis?.vulnerability_type">
+              <span class="label">Type</span>
+              <span class="value">
+                <span class="badge badge-purple" x-text="liveData.analysis?.vulnerability_type"></span>
+              </span>
+            </div>
+            <div class="insight-row" x-show="liveData.analysis?.vulnerable_parameter">
+              <span class="label">Param</span>
+              <span class="value mono" x-text="liveData.analysis?.vulnerable_parameter"></span>
+            </div>
+            <div class="insight-row" x-show="liveData.analysis?.entry_points_total">
+              <span class="label">Entry pts</span>
+              <span class="value" x-text="liveData.analysis?.entry_points_total + ' found'"></span>
+            </div>
+            <div class="insight-row" x-show="liveData.analysis?.exploit_primitives_count">
+              <span class="label">Primitives</span>
+              <span class="value" x-text="liveData.analysis?.exploit_primitives_count + ' identified'"></span>
+            </div>
+            <div class="insight-row" x-show="liveData.analysis?.patch_completeness">
+              <span class="label">Patch</span>
+              <span class="value">
+                <span class="badge"
+                  :class="liveData.analysis?.patch_completeness === 'complete' ? 'badge-green' : (liveData.analysis?.patch_completeness === 'partial' ? 'badge-amber' : 'badge-muted')"
+                  x-text="liveData.analysis?.patch_completeness"></span>
+              </span>
+            </div>
+            <!-- Exploit strategy hint -->
+            <div x-show="liveData.analysis?.exploit_strategy" style="margin-top:8px">
+              <div style="font-size:9.5px;color:var(--text-faint);text-transform:uppercase;letter-spacing:0.1em;margin-bottom:4px;font-weight:700">Strategy hint</div>
+              <p style="font-size:11px;color:var(--text-secondary);line-height:1.45;margin:0"
+                 x-text="(liveData.analysis?.exploit_strategy || '').slice(0, 120) + ((liveData.analysis?.exploit_strategy || '').length > 120 ? '…' : '')"></p>
+            </div>
+          </div>
+
+          <!-- Agent Activity — visible during exploit construction -->
+          <div class="insight-card"
+            x-show="liveData.generation_progress || (currentPhase === 'generating' && !completed)">
+            <div class="insight-head">
+              <span class="insight-icon" style="background:var(--accent-2-dim);color:var(--accent-2)">⚡</span>
+              Agent Activity
+              <span class="badge badge-blue" x-show="currentPhase === 'generating' && !completed" style="margin-left:auto">
+                <span class="dot dot-blue"></span>live
+              </span>
+            </div>
+            <!-- Progress bar -->
+            <div class="gen-progress" x-show="liveData.generation_progress">
+              <div class="gen-progress-header">
+                <span>Exploit construction iterations</span>
+                <span x-text="(liveData.generation_progress?.current_step || '—') + ' / ' + (liveData.generation_progress?.max_steps || '—')"></span>
+              </div>
+              <div class="gen-progress-bar">
+                <div class="gen-progress-fill"
+                  :style="'width:' + Math.round(((liveData.generation_progress?.current_step || 0) / (liveData.generation_progress?.max_steps || 1)) * 100) + '%'">
+                </div>
+              </div>
+            </div>
+            <div class="insight-row" x-show="liveData.generation_progress?.tool_calls">
+              <span class="label">Tool calls</span>
+              <span class="value" x-text="liveData.generation_progress?.tool_calls + ' made'"></span>
+            </div>
+            <div class="insight-row" x-show="liveData.generation_progress?.last_tool">
+              <span class="label">Last action</span>
+              <span class="value mono" style="font-size:11px" x-text="liveData.generation_progress?.last_tool"></span>
+            </div>
+            <div x-show="!liveData.generation_progress" style="font-size:11px;color:var(--text-muted);margin-top:4px;line-height:1.5">
+              Claude is autonomously probing the target and iterating on the exploit. Activity updates will appear in the log below.
+            </div>
+          </div>
+
+          <!-- Environment -->
+          <div class="insight-card" x-show="liveData.environment">
+            <div class="insight-head">
+              <span class="insight-icon">⊞</span> Target Environment
+            </div>
+            <div class="insight-row">
+              <span class="label">Status</span>
+              <span class="value">
+                <span class="badge"
+                  :class="liveData.environment?.status === 'ready' ? 'badge-green' : 'badge-red'"
+                  x-text="liveData.environment?.status || '—'"></span>
+              </span>
+            </div>
+            <div class="insight-row" x-show="liveData.environment?.strategy">
+              <span class="label">Strategy</span>
+              <span class="value mono" style="font-size:11px" x-text="liveData.environment?.strategy"></span>
+            </div>
+            <div class="insight-row" x-show="liveData.environment?.target_url_internal">
+              <span class="label">URL</span>
+              <span class="value mono" style="font-size:11px;color:var(--accent);word-break:break-all"
+                x-text="liveData.environment?.target_url_internal"></span>
+            </div>
+            <div class="insight-row" x-show="liveData.environment?.image">
+              <span class="label">Image</span>
+              <span class="value mono" style="font-size:11px;word-break:break-all"
+                x-text="(liveData.environment?.image || '').split('/').pop()"></span>
+            </div>
+            <div class="insight-row" x-show="liveData.environment?.attempt_count">
+              <span class="label">Attempts</span>
+              <span class="value"
+                x-text="liveData.environment?.attempt_count + (liveData.environment?.attempt_count > 1 ? ' (with retries)' : '')"></span>
+            </div>
+          </div>
+
+          <!-- Validation result (live) -->
+          <div class="insight-card" x-show="liveData.validation">
+            <div class="insight-head">
+              <span class="insight-icon" :style="liveData.validation?.success ? 'background:var(--green-dim);color:var(--green)' : ''">✓</span>
+              Validation
+            </div>
+            <div class="insight-row">
+              <span class="label">Outcome</span>
+              <span class="value">
+                <span class="badge"
+                  :class="liveData.validation?.success ? 'badge-green' : 'badge-amber'"
+                  x-text="liveData.validation?.success ? 'Exploit confirmed' : 'Not confirmed'"></span>
+              </span>
+            </div>
+            <div class="insight-row" x-show="liveData.validation?.exit_code !== undefined && liveData.validation?.exit_code !== null">
+              <span class="label">Exit code</span>
+              <span class="value mono" x-text="liveData.validation?.exit_code"></span>
+            </div>
+            <div class="insight-row" x-show="liveData.validation?.execution_time">
+              <span class="label">Run time</span>
+              <span class="value mono" x-text="fmtDuration(liveData.validation?.execution_time)"></span>
+            </div>
+            <div class="insight-row" x-show="liveData.validation?.failure_type">
+              <span class="label">Failure</span>
+              <span class="value mono" style="font-size:11px;color:var(--amber)"
+                x-text="liveData.validation?.failure_type"></span>
+            </div>
+            <!-- Success indicators matched -->
+            <div x-show="(liveData.validation?.keywords_found || []).length > 0" style="margin-top:8px">
+              <div style="font-size:9.5px;color:var(--text-faint);text-transform:uppercase;letter-spacing:0.1em;margin-bottom:4px;font-weight:700">Success indicators</div>
+              <div class="flex flex-wrap gap-1">
+                <template x-for="kw in (liveData.validation?.keywords_found || []).slice(0,4)" :key="kw">
+                  <span class="badge badge-green" style="font-size:9.5px" x-text="kw"></span>
+                </template>
+              </div>
+            </div>
+          </div>
+
+          <!-- Artifacts -->
+          <div class="insight-card" x-show="hasArtifacts">
+            <div class="insight-head">
+              <span class="insight-icon">↓</span> Artifacts
+            </div>
+            <div class="artifact-row" x-show="liveData.exploit?.code">
+              <span class="ico">⚡</span>
+              <div class="name">
+                exploit.py
+                <div class="meta">
+                  <span x-text="(liveData.exploit?.code_length || 0) + ' chars'"></span>
+                  <span x-show="(liveData.exploit?.dependencies || []).length"
+                    x-text="' · ' + (liveData.exploit?.dependencies || []).length + ' deps'"></span>
+                </div>
+              </div>
+              <div class="actions">
+                <button class="btn btn-ghost" @click="previewExploit = !previewExploit"
+                  x-text="previewExploit ? 'Hide' : 'Preview'"></button>
+                <a class="btn btn-secondary" :href="'/api/gui/runs/' + run_id + '/artifacts/poc'" download>↓</a>
+              </div>
+            </div>
+
+            <div class="artifact-row" x-show="liveData.environment?.target_url_internal">
+              <span class="ico">⊞</span>
+              <div class="name">
+                env-handle.json
+                <div class="meta" x-text="liveData.environment?.strategy || ''"></div>
+              </div>
+              <div class="actions">
+                <a class="btn btn-secondary" :href="'/api/gui/runs/' + run_id + '/artifacts/env-handle'" download>↓</a>
+              </div>
+            </div>
+
+            <div class="artifact-row" x-show="liveData.validation?.logs_preview">
+              <span class="ico">⎙</span>
+              <div class="name">
+                validation.log
+                <div class="meta" x-text="liveData.validation?.success ? 'success' : 'failure'"></div>
+              </div>
+              <div class="actions">
+                <a class="btn btn-secondary" :href="'/api/gui/runs/' + run_id + '/artifacts/validation-log'" download>↓</a>
+              </div>
+            </div>
+          </div>
+
+          <!-- Live exploit preview -->
+          <div class="code-block-wrapper" x-show="previewExploit && liveData.exploit?.code">
+            <div class="code-block-header">
+              <div class="code-dots"><span></span><span></span><span></span></div>
+              <span class="text-mono">live exploit.py</span>
+              <button class="btn btn-ghost btn-xs" @click="copyText(liveData.exploit?.code || '')">⎘ copy</button>
+            </div>
+            <pre class="hljs"><code class="language-python" x-text="liveData.exploit?.code || ''" style="max-height:280px"></code></pre>
+          </div>
+
+          <!-- Empty state when nothing live yet -->
+          <div class="insight-card empty" x-show="!liveData.vulnerability && !liveData.analysis && !liveData.environment && !liveData.exploit">
+            <div class="insight-head">
+              <span class="insight-icon">◌</span> Insights
+            </div>
+            <p class="text-sm text-muted" style="margin:0;line-height:1.5">
+              Live insights and artifacts appear here as the pipeline progresses through each stage.
+            </p>
+          </div>
+        </div><!-- end insight-panel -->
+      </div><!-- end run-layout -->
+
+    </div>
+  </div>
+  </template>
+
+  <!-- Report viewer -->
+  <template x-if="$store.app.view === 'report'">
+  <div class="page" x-data="reportView()" x-init="init()">
+
+    <!-- Loading skeleton -->
+    <div x-show="loading" style="padding-top:4px">
+      <div class="card mb-4" style="display:flex;gap:16px;align-items:flex-start">
+        <div class="skel-line" style="width:80px;height:80px;border-radius:50%;flex-shrink:0"></div>
+        <div style="flex:1;display:flex;flex-direction:column;gap:10px;padding-top:6px">
+          <div class="skel-line" style="height:20px;width:180px"></div>
+          <div class="skel-line" style="height:12px;width:100%"></div>
+          <div class="skel-line" style="height:12px;width:68%"></div>
+        </div>
+      </div>
+      <div class="card mb-4" style="display:flex;flex-direction:column;gap:10px">
+        <div class="skel-line" style="height:14px;width:160px"></div>
+        <div class="skel-line" style="height:8px;width:100%"></div>
+        <div class="skel-line" style="height:8px;width:90%"></div>
+        <div class="skel-line" style="height:8px;width:75%"></div>
+        <div class="skel-line" style="height:8px;width:60%"></div>
+      </div>
+      <div class="card" style="display:flex;flex-direction:column;gap:10px">
+        <div class="skel-line" style="height:14px;width:120px"></div>
+        <div class="skel-line" style="height:12px;width:100%"></div>
+        <div class="skel-line" style="height:12px;width:80%"></div>
+        <div class="skel-line" style="height:12px;width:55%"></div>
+      </div>
+    </div>
+
+    <!-- Error -->
+    <div x-show="error && !loading" class="card" style="border-color:var(--red);color:var(--red)">
+      <div x-text="error"></div>
+      <div class="mt-2 text-sm text-muted">The report data may not be available yet. Check back when the run completes.</div>
+    </div>
+
+    <div x-show="!loading && !error && data">
+
+      <!-- Report header -->
+      <div class="flex items-center justify-between mb-4">
+        <button class="btn btn-ghost" @click="$store.app.go('/')">← Runs</button>
+        <div class="flex gap-2">
+          <button class="btn btn-secondary btn-sm" @click="downloadPoC()" x-show="exploit.code">↓ Exploit (.py)</button>
+          <button class="btn btn-secondary btn-sm" @click="downloadReport()">↓ Report (.md)</button>
+        </div>
+      </div>
+
+      <!-- CVE header card -->
+      <div class="card card-hero mb-4">
+        <div class="flex gap-4 items-start flex-wrap">
+          <!-- CVSS ring -->
+          <div class="cvss-ring" x-show="vuln.cvss_score && vuln.cvss_score !== 'N/A'">
+            <svg width="80" height="80" viewBox="0 0 80 80">
+              <circle cx="40" cy="40" r="34" fill="none" stroke="var(--border)" stroke-width="6"/>
+              <circle cx="40" cy="40" r="34" fill="none"
+                :stroke="cvssColor(vuln.cvss_score)" stroke-width="6"
+                stroke-linecap="round"
+                :style="'stroke-dasharray:' + (Math.min(parseFloat(vuln.cvss_score)||0,10)/10 * 213.6) + ' 213.6'"/>
+            </svg>
+            <div class="cvss-text">
+              <span x-text="vuln.cvss_score"></span>
+              <span class="cvss-label">CVSS</span>
+            </div>
+          </div>
+
+          <!-- Meta -->
+          <div style="flex:1">
+            <div class="flex items-center gap-2 mb-2 flex-wrap">
+              <h1 style="font-size:20px;font-weight:700;color:var(--text-primary)" x-text="vuln.cve_id || data.cve_id"></h1>
+              <span class="badge" :class="outcomeBadge" x-text="outcomeLabel.replace(/_/g,' ')"></span>
+            </div>
+            <div class="flex flex-wrap gap-2 mb-3">
+              <span class="badge badge-purple" x-show="vuln.vulnerability_type || analysis.vulnerability_type"
+                x-text="vuln.vulnerability_type || analysis.vulnerability_type"></span>
+              <span class="badge badge-muted" x-show="vuln.cwe_id && vuln.cwe_id !== 'Unknown'" x-text="vuln.cwe_id"></span>
+              <span class="badge badge-muted" x-show="vuln.severity && vuln.severity !== 'Unknown'" x-text="vuln.severity"></span>
+            </div>
+            <div x-show="vuln.affected_product || vuln.affected_vendor" class="text-sm text-muted mb-2">
+              <span x-text="[vuln.affected_vendor, vuln.affected_product].filter(Boolean).join(' / ')"></span>
+              <span x-show="vuln.affected_versions && vuln.affected_versions.length"
+                x-text="' — ' + (vuln.affected_versions || []).slice(0,3).join(', ')"></span>
+            </div>
+            <p x-show="vuln.description" class="text-sm" style="color:var(--text-secondary);line-height:1.6"
+              x-text="(vuln.description || '').slice(0,300) + ((vuln.description || '').length > 300 ? '…' : '')"></p>
+          </div>
+
+          <!-- Stats -->
+          <div style="min-width:120px;flex-shrink:0">
+            <div style="font-size:12px;color:var(--text-muted);margin-bottom:6px">Run stats</div>
+            <div class="text-sm" style="color:var(--text-secondary);margin-bottom:4px">
+              <span style="color:var(--text-muted)">Time: </span>
+              <span x-text="fmtDuration(run?.elapsed_seconds)"></span>
+            </div>
+            <div class="text-sm" style="color:var(--text-secondary);margin-bottom:4px">
+              <span style="color:var(--text-muted)">Refinements: </span>
+              <span x-text="data.refinement_iteration || 0"></span>
+            </div>
+            <div class="text-sm" style="color:var(--text-secondary)">
+              <span style="color:var(--text-muted)">LLM calls: </span>
+              <span x-text="session.tool_call_count || '—'"></span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Run timeline strip: the high-level story without
+           making the reviewer pivot between tabs. Each segment
+           is clickable and jumps to the corresponding tab. -->
+      <div class="card mb-4 timeline-card">
+        <div class="timeline-strip">
+          <template x-for="(stage, i) in timelineStages" :key="stage.key">
+            <div class="timeline-stage" @click="setTab(stage.tab)" role="button" tabindex="0">
+              <div class="timeline-icon" :style="'color:' + timelineStatusColor(stage.status)">
+                <span class="timeline-status" x-text="timelineStatusIcon(stage.status)"></span>
+                <span class="timeline-emoji" x-text="stage.icon"></span>
+              </div>
+              <div class="timeline-text">
+                <div class="timeline-label" x-text="stage.label"></div>
+                <div class="timeline-detail text-sm text-muted" x-text="stage.detail"></div>
+              </div>
+              <span x-show="i < timelineStages.length - 1" class="timeline-sep">→</span>
+            </div>
+          </template>
+        </div>
+      </div>
+
+      <!-- Dimensional scores (if available) -->
+      <div class="card mb-4" x-show="lastDimScore">
+        <div class="card-title">Exploit quality scores</div>
+        <template x-for="[key, val] in Object.entries(lastDimScore || {})" :key="key">
+          <div x-show="typeof val === 'number'" class="score-row">
+            <div class="score-label" x-text="scoreLabel(key)"></div>
+            <div class="score-bar-track">
+              <div class="score-bar-fill" :style="'width:' + (val * 100) + '%'"></div>
+            </div>
+            <div class="score-value" x-text="scorePct(val)"></div>
+          </div>
+        </template>
+      </div>
+
+      <!-- Tab bar -->
+      <div class="tab-bar">
+        <template x-for="tab in tabs" :key="tab">
+          <button class="tab-item" :class="{ active: activeTab === tab }" @click="setTab(tab)">
+            <span class="tab-icon" x-text="tabIcons[tab]"></span>
+            <span x-text="tabLabels[tab]"></span>
+          </button>
+        </template>
+      </div>
+
+      <!-- ── Overview tab ──────────────────────────────────── -->
+      <div x-show="activeTab === 'overview'">
+        <div class="card mb-4">
+          <div class="card-title">Executive summary</div>
+          <p class="text-sm" style="color:var(--text-secondary);line-height:1.7;white-space:pre-wrap"
+            x-text="execSummary"></p>
+        </div>
+
+        <div class="card mb-4" x-show="data.errors && data.errors.length">
+          <div class="card-title">Errors recorded</div>
+          <template x-for="(err, i) in data.errors" :key="i">
+            <div style="margin-bottom:8px;font-size:12px;color:var(--red);font-family:monospace">
+              [<span x-text="err.state"></span>] <span x-text="JSON.stringify(err.error)"></span>
+            </div>
+          </template>
+        </div>
+      </div>
+
+      <!-- ── Attack Surface tab ────────────────────────────── -->
+      <div x-show="activeTab === 'attack'">
+        <div x-show="!hasAttackData" class="empty-state">
+          <div class="empty-icon">⊡</div>
+          <div class="empty-title">No attack surface data</div>
+          <p class="text-sm">Attack surface analysis was not captured for this run.</p>
+        </div>
+        <div class="card mb-4" x-show="entryPoints.length">
+          <div class="card-title">Entry points</div>
+          <ul style="margin:0;padding-left:18px">
+            <template x-for="ep in entryPoints" :key="ep">
+              <li class="text-sm" style="color:var(--text-secondary);margin-bottom:4px;font-family:monospace" x-text="ep"></li>
+            </template>
+          </ul>
+        </div>
+
+        <div class="card mb-4" x-show="analysis.vulnerable_parameter">
+          <div class="card-title">Vulnerable parameter</div>
+          <code style="color:var(--accent);font-size:13px" x-text="analysis.vulnerable_parameter"></code>
+        </div>
+
+        <div class="card mb-4" x-show="attackVectors.length">
+          <div class="card-title">Attack vectors</div>
+          <table class="data-table">
+            <thead><tr><th>Type</th><th>Description</th><th>Precondition</th></tr></thead>
+            <tbody>
+              <template x-for="(av, i) in attackVectors" :key="i">
+                <tr>
+                  <td><span class="badge badge-purple" x-text="av.type || av.vector_type || '—'"></span></td>
+                  <td x-text="av.description || av.detail || '—'"></td>
+                  <td x-text="av.precondition || av.prerequisite || '—'"></td>
+                </tr>
+              </template>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="card mb-4" x-show="exploitPrimitives.length">
+          <div class="card-title">Exploit primitives</div>
+          <template x-for="(p, i) in exploitPrimitives" :key="i">
+            <div style="margin-bottom:12px;padding:10px;background:var(--bg-elevated);border-radius:6px">
+              <div class="flex gap-3 flex-wrap mb-2">
+                <span class="text-sm"><span style="color:var(--text-muted)">Attacker controls: </span><span style="color:var(--text-primary)" x-text="p.attacker_control || '—'"></span></span>
+                <span class="text-sm"><span style="color:var(--text-muted)">Effect: </span><span style="color:var(--green)" x-text="p.attacker_effect || '—'"></span></span>
+              </div>
+              <div x-show="p.payload_template" class="text-mono text-sm" style="color:var(--text-secondary);white-space:pre-wrap" x-text="p.payload_template"></div>
+            </div>
+          </template>
+        </div>
+
+        <div class="card mb-4" x-show="analysis.taint_flow_summary">
+          <div class="card-title">Taint flow summary</div>
+          <p class="text-sm" style="color:var(--text-secondary);white-space:pre-wrap;line-height:1.6" x-text="analysis.taint_flow_summary"></p>
+        </div>
+
+        <div class="card" x-show="analysis.patch_completeness">
+          <div class="card-title">Patch completeness</div>
+          <span class="badge"
+            :class="analysis.patch_completeness === 'complete' ? 'badge-green' : analysis.patch_completeness === 'partial' ? 'badge-amber' : 'badge-muted'"
+            x-text="analysis.patch_completeness"></span>
+        </div>
+      </div>
+
+      <!-- ── Exploit tab ───────────────────────────────────── -->
+      <div x-show="activeTab === 'exploit'">
+        <div x-show="!exploit.code" class="empty-state">
+          <div class="empty-icon">⚡</div>
+          <div class="empty-title">No PoC generated</div>
+          <p class="text-sm">The exploit could not be generated for this run.</p>
+        </div>
+
+        <div x-show="exploit.code">
+          <!-- Actions -->
+          <div class="flex gap-2 mb-3 flex-wrap">
+            <div class="flex gap-2">
+              <span class="badge badge-purple" x-show="exploit.language" x-text="exploit.language || 'python'"></span>
+              <span class="badge badge-muted" x-show="exploit.type || exploit.exploit_type" x-text="exploit.type || exploit.exploit_type"></span>
+            </div>
+            <div style="margin-left:auto" class="flex gap-2">
+              <button class="btn btn-secondary btn-sm" @click="copyPoC()">⎘ Copy</button>
+              <button class="btn btn-secondary btn-sm" @click="downloadPoC()">↓ Download .py</button>
+            </div>
+          </div>
+
+          <!-- Code block -->
+          <div class="code-block-wrapper mb-4">
+            <div class="code-block-header">
+              <div class="code-dots"><span></span><span></span><span></span></div>
+              <span class="text-mono" style="flex:1" x-text="'poc_' + (data.cve_id || '') + '.py'"></span>
+              <span class="text-muted text-mono"
+                x-text="(exploit.code || '').split('\n').length + ' lines · ' + (exploit.code || '').length + ' chars'"></span>
+            </div>
+            <pre class="hljs"><code class="language-python" x-text="exploit.code"></code></pre>
+          </div>
+
+          <!-- Dependencies -->
+          <div class="card mb-4" x-show="exploit.dependencies && exploit.dependencies.length">
+            <div class="card-title">Dependencies</div>
+            <div class="flex flex-wrap gap-2">
+              <template x-for="dep in (exploit.dependencies || [])" :key="dep">
+                <code style="background:var(--bg-elevated);padding:3px 8px;border-radius:4px;font-size:12px;color:var(--text-secondary)" x-text="dep"></code>
+              </template>
+            </div>
+          </div>
+
+          <!-- Usage -->
+          <div class="card" x-show="exploit.usage">
+            <div class="card-title">Usage</div>
+            <pre style="font-size:12px;color:var(--text-secondary);white-space:pre-wrap;margin:0" x-text="exploit.usage"></pre>
+          </div>
+        </div>
+      </div>
+
+      <!-- ── Session Log tab ───────────────────────────────── -->
+      <div x-show="activeTab === 'session'">
+        <!-- Stats row -->
+        <div class="flex gap-3 mb-4 flex-wrap">
+          <div class="card" style="flex:1;min-width:120px;text-align:center">
+            <div style="font-size:22px;font-weight:700;color:var(--accent)" x-text="session.tool_call_count || toolCalls.length || 0"></div>
+            <div class="text-sm text-muted">Tool calls</div>
+          </div>
+          <div class="card" style="flex:1;min-width:120px;text-align:center">
+            <div style="font-size:22px;font-weight:700;color:var(--text-primary)" x-text="session.conversation_turns || '—'"></div>
+            <div class="text-sm text-muted">LLM turns</div>
+          </div>
+          <div class="card" style="flex:1;min-width:120px;text-align:center">
+            <div style="font-size:22px;font-weight:700;color:var(--text-primary)" x-text="(session.approaches_tried || []).length"></div>
+            <div class="text-sm text-muted">Approaches</div>
+          </div>
+        </div>
+
+        <!-- Approaches tried -->
+        <div class="card mb-4" x-show="session.approaches_tried && session.approaches_tried.length">
+          <div class="card-title">Approaches tried</div>
+          <ul style="margin:0;padding-left:18px">
+            <template x-for="(a, i) in (session.approaches_tried || [])" :key="i">
+              <li class="text-sm" style="color:var(--text-secondary);margin-bottom:4px" x-text="a"></li>
+            </template>
+          </ul>
+        </div>
+
+        <!-- Hypotheses -->
+        <div class="card mb-4" x-show="session.hypotheses_tested && session.hypotheses_tested.length">
+          <div class="card-title">Hypotheses tested</div>
+          <table class="data-table">
+            <thead><tr><th>Hypothesis</th><th>Result</th></tr></thead>
+            <tbody>
+              <template x-for="(h, i) in (session.hypotheses_tested || [])" :key="i">
+                <tr>
+                  <td x-text="h.hypothesis || '—'"></td>
+                  <td x-text="h.result || '—'"></td>
+                </tr>
+              </template>
+            </tbody>
+          </table>
+        </div>
+
+        <!-- Tool call timeline -->
+        <div class="card mb-4" x-show="toolCalls.length">
+          <div class="card-title">Tool call timeline</div>
+          <template x-for="(tc, i) in toolCalls" :key="i">
+            <div class="tool-call-item">
+              <div class="tool-call-header" @click="toggleToolCall(i)">
+                <span style="color:var(--text-muted);font-size:11px;width:24px;flex-shrink:0" x-text="(tc.step || i+1) + '.'"></span>
+                <span class="tool-name" x-text="tc.tool_name || '—'"></span>
+                <span class="flex-1 text-sm" style="color:var(--text-secondary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap" x-text="tc.input_summary || ''"></span>
+                <span class="http-status" :class="httpStatusClass(tc.http_status)"
+                  x-show="tc.http_status" x-text="tc.http_status"></span>
+                <svg width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"
+                  :style="openToolCalls[i] ? 'transform:rotate(90deg)' : ''" style="flex-shrink:0;transition:transform 0.15s">
+                  <path d="M9 18l6-6-6-6"/>
+                </svg>
+              </div>
+              <div class="tool-call-body" x-show="openToolCalls[i]">
+                <div class="tool-io-label">Input</div>
+                <div class="tool-io-content" x-text="tc.input_full || tc.input_summary || '—'"></div>
+                <div class="tool-io-label">Output</div>
+                <div class="tool-io-content" x-text="tc.output_full || tc.output_summary || '—'"></div>
+              </div>
+            </div>
+          </template>
+        </div>
+
+        <!-- Environment facts -->
+        <div class="card" x-show="session.environment_facts && Object.keys(session.environment_facts || {}).length">
+          <div class="card-title">Environment facts</div>
+          <table class="data-table">
+            <tbody>
+              <template x-for="[k, v] in Object.entries(session.environment_facts || {})" :key="k">
+                <tr>
+                  <td style="font-family:monospace;color:var(--text-muted)" x-text="k"></td>
+                  <td style="font-family:monospace" x-text="v"></td>
+                </tr>
+              </template>
+            </tbody>
+          </table>
+        </div>
+
+        <!-- Empty state -->
+        <div x-show="!hasSessionData" class="empty-state">
+          <div class="empty-icon">◈</div>
+          <div class="empty-title">No session data recorded</div>
+          <p class="text-sm" x-show="outcomeLabel === 'ENV_FAILED'">
+            Generation did not run — the pipeline stopped at environment provisioning.
+          </p>
+          <p class="text-sm" x-show="outcomeLabel !== 'ENV_FAILED'">
+            Tool call history was not available for this run.
+          </p>
+        </div>
+      </div>
+
+      <!-- ── Validation tab ────────────────────────────────── -->
+      <div x-show="activeTab === 'validation'">
+        <!-- Empty state when validation never ran -->
+        <div x-show="!validation.success && !validation.logs && !validation.evidence" class="empty-state">
+          <div class="empty-icon">✓</div>
+          <div class="empty-title">Validation did not run</div>
+          <p class="text-sm" x-show="outcomeLabel === 'ENV_FAILED'">
+            The pipeline stopped at environment provisioning — no exploit was generated or validated.
+          </p>
+          <p class="text-sm" x-show="outcomeLabel !== 'ENV_FAILED' && !exploit.code">
+            No exploit was generated — validation was skipped.
+          </p>
+        </div>
+
+        <!-- Banner (only show when validation ran) -->
+        <div class="card mb-4" x-show="validation.success !== undefined || validation.logs || validation.evidence"
+          :style="'border-color:' + (validation.success ? 'var(--green)' : 'var(--amber)')">
+          <div class="flex items-center gap-3">
+            <span style="font-size:28px" x-text="validation.success ? '✓' : '✗'"
+              :style="'color:' + (validation.success ? 'var(--green)' : 'var(--amber)')"></span>
+            <div>
+              <div style="font-weight:600;font-size:15px" x-text="validation.success ? 'Exploit confirmed' : 'Exploit did not succeed'"></div>
+              <div class="text-sm text-muted" x-show="validation.execution_time">
+                Execution time: <span x-text="fmtDuration(validation.execution_time)"></span>
+              </div>
+            </div>
+            <div style="margin-left:auto" x-show="validation.evidence?.exit_code !== undefined" class="text-sm">
+              <span style="color:var(--text-muted)">Exit code: </span>
+              <code x-text="validation.evidence?.exit_code"></code>
+            </div>
+          </div>
+        </div>
+
+        <!-- Success indicators -->
+        <div class="card mb-4" x-show="(validation.success_indicators?.keywords_found || []).length">
+          <div class="card-title">Success indicators matched</div>
+          <div class="flex flex-wrap gap-2">
+            <template x-for="kw in (validation.success_indicators?.keywords_found || [])" :key="kw">
+              <span class="badge badge-green" x-text="kw"></span>
+            </template>
+          </div>
+        </div>
+
+        <!-- Execution output -->
+        <div class="card mb-4" x-show="validation.logs">
+          <div class="collapsible-header" @click="$el.nextElementSibling.style.display = $el.nextElementSibling.style.display === 'none' ? 'block' : 'none'">
+            <svg class="chevron open" viewBox="0 0 16 16" fill="currentColor">
+              <path d="M6 3l5 5-5 5" stroke="currentColor" stroke-width="1.5" fill="none"/>
+            </svg>
+            Execution output
+          </div>
+          <div>
+            <pre class="raw-log" x-text="validation.logs"></pre>
+          </div>
+        </div>
+
+        <!-- Enhanced monitoring -->
+        <div class="card" x-show="validation.enhanced_evidence || validation.monitoring_data">
+          <div class="card-title">Enhanced monitoring</div>
+          <table class="data-table" x-show="monitoringRows.length">
+            <tbody>
+              <template x-for="(r, i) in monitoringRows" :key="i">
+                <tr>
+                  <td style="color:var(--text-muted);width:40%" x-text="r.label"></td>
+                  <td style="font-family:monospace" x-text="r.value"></td>
+                </tr>
+              </template>
+            </tbody>
+          </table>
+          <div class="text-sm text-muted" x-show="!monitoringRows.length">
+            Monitoring data captured but contained no scalar fields to summarize.
+          </div>
+          <div class="mt-2">
+            <button class="btn btn-ghost btn-sm" @click="showMonitoringRaw = !showMonitoringRaw"
+              x-text="showMonitoringRaw ? 'Hide raw payload' : 'Show raw payload'"></button>
+            <pre class="raw-log mt-2" x-show="showMonitoringRaw"
+              x-text="JSON.stringify(validation.enhanced_evidence || validation.monitoring_data, null, 2)"></pre>
+          </div>
+        </div>
+      </div>
+
+      <!-- ── Environment tab ───────────────────────────────── -->
+      <div x-show="activeTab === 'environment'">
+        <!-- No data for this run (pre-fix historical runs) -->
+        <div x-show="!envHandle.status" class="empty-state">
+          <div class="empty-icon">⊞</div>
+          <div class="empty-title">No environment data recorded</div>
+          <p class="text-sm">Environment provisioning details were not captured for this run.</p>
+        </div>
+
+        <div x-show="envHandle.status" class="card mb-4">
+          <div class="card-title">Provisioning summary</div>
+          <div class="flex flex-wrap gap-3 mb-4">
+            <div>
+              <span style="color:var(--text-muted);font-size:12px">Status</span><br>
+              <span class="badge" :class="envHandle.status === 'ready' ? 'badge-green' : 'badge-red'"
+                x-text="envHandle.status || '—'"></span>
+            </div>
+            <div x-show="envHandle.strategy">
+              <span style="color:var(--text-muted);font-size:12px">Strategy</span><br>
+              <span class="badge badge-muted" x-text="envHandle.strategy || '—'"></span>
+            </div>
+            <div x-show="envHandle.target_url_internal">
+              <span style="color:var(--text-muted);font-size:12px">Target URL</span><br>
+              <code style="font-size:12px;color:var(--accent)" x-text="envHandle.target_url_internal"></code>
+            </div>
+          </div>
+
+          <!-- Readiness proof -->
+          <div x-show="envHandle.readiness_proof" class="mb-4">
+            <div class="card-title">Readiness proof</div>
+            <div class="flex flex-wrap gap-3">
+              <template x-for="[k, v] in Object.entries(envHandle.readiness_proof || {})" :key="k">
+                <div class="flex items-center gap-1">
+                  <span x-text="v ? '✓' : '✗'" :style="'color:' + (v ? 'var(--green)' : 'var(--red)')"></span>
+                  <span class="text-sm" style="color:var(--text-secondary)" x-text="k.replace(/_/g,' ')"></span>
+                </div>
+              </template>
+            </div>
+          </div>
+
+          <!-- Diagnostics (on failure) -->
+          <div x-show="envHandle.diagnostics && envHandle.status !== 'ready'" class="mb-4">
+            <div class="card-title" style="color:var(--amber)">Diagnostics</div>
+
+            <table class="data-table">
+              <tbody>
+                <tr x-show="diagText('reason')">
+                  <td style="color:var(--text-muted);width:30%">Termination reason</td>
+                  <td x-text="diagText('reason')"></td>
+                </tr>
+                <tr x-show="diagText('final_failure_type')">
+                  <td style="color:var(--text-muted)">Final failure type</td>
+                  <td><span class="badge badge-amber" x-text="diagText('final_failure_type')"></span></td>
+                </tr>
+                <tr x-show="diagText('final_error_summary')">
+                  <td style="color:var(--text-muted)">Error summary</td>
+                  <td style="font-family:monospace;font-size:12px" x-text="diagText('final_error_summary')"></td>
+                </tr>
+                <tr x-show="diagText('final_root_cause')">
+                  <td style="color:var(--text-muted)">Root cause hypothesis</td>
+                  <td x-text="diagText('final_root_cause')"></td>
+                </tr>
+              </tbody>
+            </table>
+
+            <div class="mt-3" x-show="diagTried.length">
+              <div class="text-sm text-muted mb-1">Strategies tried</div>
+              <div class="flex flex-wrap gap-2">
+                <template x-for="s in diagTried" :key="s">
+                  <span class="badge badge-muted" x-text="s"></span>
+                </template>
+              </div>
+            </div>
+
+            <div class="mt-3" x-show="diagSkipped.length">
+              <div class="text-sm text-muted mb-1">Strategies skipped</div>
+              <ul style="margin:0;padding-left:18px">
+                <template x-for="(s, i) in diagSkipped" :key="i">
+                  <li class="text-sm" style="color:var(--text-secondary);margin-bottom:4px">
+                    <span class="badge badge-muted" x-text="s.strategy || s"></span>
+                    <span x-show="s.reason" style="color:var(--text-muted)" x-text="' — ' + s.reason"></span>
+                  </li>
+                </template>
+              </ul>
+            </div>
+
+            <div class="mt-3" x-show="diagSuggestions.length">
+              <div class="text-sm text-muted mb-1">Suggested refinements</div>
+              <ul style="margin:0;padding-left:18px">
+                <template x-for="(s, i) in diagSuggestions" :key="i">
+                  <li class="text-sm" style="color:var(--text-secondary);margin-bottom:4px"
+                    x-text="typeof s === 'string' ? s : (s.action || JSON.stringify(s))"></li>
+                </template>
+              </ul>
+            </div>
+
+            <details class="mt-3" x-show="envHandle.diagnostics?.last_compose_excerpt">
+              <summary class="text-sm text-muted" style="cursor:pointer">Last compose excerpt</summary>
+              <pre class="raw-log mt-2" x-text="envHandle.diagnostics?.last_compose_excerpt"></pre>
+            </details>
+          </div>
+        </div>
+
+        <!-- Attempt history -->
+        <div class="card" x-show="envAttemptHistory.length">
+          <div class="card-title">Attempt history</div>
+          <template x-for="(attempt, i) in envAttemptHistory" :key="i">
+            <div style="margin-bottom:8px;border:1px solid var(--border);border-radius:6px;overflow:hidden">
+              <div class="tool-call-header" @click="toggleToolCall('env_' + i)"
+                :style="(attempt.probe_success ? 'border-left:3px solid var(--green)' : (attempt.hard_success ? 'border-left:3px solid var(--amber)' : 'border-left:3px solid var(--red)'))">
+                <span class="text-sm" style="color:var(--text-muted);width:28px" x-text="'#' + (i+1)"></span>
+                <span class="badge badge-muted" x-text="attempt.strategy || '—'"></span>
+                <span :style="'color:' + attemptStatusIcon(attempt).color + ';font-weight:600'"
+                  x-text="attemptStatusIcon(attempt).icon"></span>
+                <span class="text-sm" style="color:var(--text-secondary)" x-text="attemptStatusIcon(attempt).label"></span>
+                <span class="flex-1"></span>
+                <span class="text-sm text-muted" x-text="'score ' + (attempt.progress_score ?? 0).toFixed(2)"></span>
+                <svg width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"
+                  :style="openToolCalls['env_' + i] ? 'transform:rotate(90deg)' : ''"
+                  style="flex-shrink:0;transition:transform 0.15s">
+                  <path d="M9 18l6-6-6-6"/>
+                </svg>
+              </div>
+
+              <div x-show="openToolCalls['env_' + i]" style="padding:12px;background:var(--bg-elevated);border-top:1px solid var(--border)">
+                <table class="data-table" style="margin-bottom:10px">
+                  <tbody>
+                    <tr x-show="attempt.attempt_id">
+                      <td style="color:var(--text-muted);width:32%">Attempt ID</td>
+                      <td style="font-family:monospace;font-size:12px" x-text="attempt.attempt_id"></td>
+                    </tr>
+                    <tr>
+                      <td style="color:var(--text-muted)">Containers started</td>
+                      <td>
+                        <span x-text="attempt.hard_success ? '✓ yes' : '✗ no'"
+                          :style="'color:' + (attempt.hard_success ? 'var(--green)' : 'var(--red)')"></span>
+                        <span x-show="attempt.hard_exit_code !== null && attempt.hard_exit_code !== undefined"
+                          class="text-sm text-muted"
+                          x-text="' (exit ' + attempt.hard_exit_code + ')'"></span>
+                      </td>
+                    </tr>
+                    <tr x-show="attempt.setup_flow_ran || attempt.setup_flow_skip_reason">
+                      <td style="color:var(--text-muted)">Setup flow</td>
+                      <td x-text="attemptSetupFlowLabel(attempt)"></td>
+                    </tr>
+                    <tr x-show="attempt.probe_attempted">
+                      <td style="color:var(--text-muted)">Probe</td>
+                      <td x-text="attemptProbeLabel(attempt)"></td>
+                    </tr>
+                  </tbody>
+                </table>
+
+                <!-- Setup-flow step breakdown -->
+                <div x-show="(attempt.setup_flow_steps || []).length" style="margin-bottom:10px">
+                  <div class="text-sm text-muted mb-1">Setup-flow steps</div>
+                  <table class="data-table">
+                    <thead><tr><th style="width:40px">#</th><th>Kind</th><th>Status</th><th>Note</th></tr></thead>
+                    <tbody>
+                      <template x-for="step in (attempt.setup_flow_steps || [])" :key="step.index">
+                        <tr>
+                          <td style="color:var(--text-muted)" x-text="step.index"></td>
+                          <td style="font-family:monospace;font-size:12px" x-text="step.kind"></td>
+                          <td>
+                            <span :style="'color:' + (step.status === 'success' ? 'var(--green)' : step.status === 'skipped' ? 'var(--text-muted)' : 'var(--red)')"
+                              x-text="step.status"></span>
+                          </td>
+                          <td class="text-sm" style="color:var(--text-secondary)"
+                            x-text="(step.error_message || step.label || '').slice(0, 120)"></td>
+                        </tr>
+                      </template>
+                    </tbody>
+                  </table>
+                </div>
+
+                <!-- Logs (collapsed by default) -->
+                <details x-show="attempt.hard_stderr_tail || attempt.hard_stdout_tail">
+                  <summary class="text-sm text-muted" style="cursor:pointer">Container logs (tail)</summary>
+                  <div x-show="attempt.hard_stderr_tail">
+                    <div class="text-sm text-muted mt-2">stderr</div>
+                    <pre class="raw-log" x-text="attempt.hard_stderr_tail"></pre>
+                  </div>
+                  <div x-show="attempt.hard_stdout_tail">
+                    <div class="text-sm text-muted mt-2">stdout</div>
+                    <pre class="raw-log" x-text="attempt.hard_stdout_tail"></pre>
+                  </div>
+                </details>
+              </div>
+            </div>
+          </template>
+        </div>
+      </div>
+
+      <!-- ── Remediation tab ───────────────────────────────── -->
+      <div x-show="activeTab === 'remediation'">
+        <div class="card mb-4">
+          <div class="card-title">Recommendations</div>
+          <ul style="margin:0;padding-left:18px" x-show="Array.isArray(remediation) && remediation.length">
+            <template x-for="(rec, i) in remediation" :key="i">
+              <li class="text-sm" style="color:var(--text-secondary);margin-bottom:8px;line-height:1.6" x-text="rec"></li>
+            </template>
+          </ul>
+          <p x-show="!Array.isArray(remediation) && remediation"
+            class="text-sm" style="color:var(--text-secondary);white-space:pre-wrap" x-text="remediation"></p>
+          <p x-show="(!remediation || (Array.isArray(remediation) && !remediation.length))"
+            class="text-sm text-muted">No specific recommendations recorded.</p>
+        </div>
+
+        <!-- References -->
+        <div class="card" x-show="references.length">
+          <div class="card-title">References</div>
+          <ul style="margin:0;padding-left:18px">
+            <template x-for="(ref, i) in references" :key="i">
+              <li class="text-sm" style="margin-bottom:6px">
+                <a :href="ref.url || ref" target="_blank" rel="noopener"
+                  style="color:var(--accent);text-decoration:none"
+                  x-text="ref.title || ref.url || ref">
+                </a>
+              </li>
+            </template>
+          </ul>
+        </div>
+      </div>
+    </div><!-- end data -->
+  </div>
+  </template><!-- end report view -->
+
+  <!-- Settings view -->
+  <template x-if="$store.app.view === 'settings'">
+  <div class="page" x-data="settingsView()" x-init="init()">
+    <div style="max-width:560px;margin:0 auto">
+      <h1 style="font-size:18px;font-weight:600;color:var(--text-primary);margin-bottom:4px">Settings</h1>
+      <p class="text-sm text-muted" style="margin-bottom:24px">API keys are saved to the project <code style="font-size:11px;background:var(--bg-elevated);padding:1px 5px;border-radius:3px">.env</code> file and loaded immediately — no restart needed.</p>
+
+      <!-- Loading -->
+      <div x-show="loading" style="padding:20px;text-align:center;color:var(--text-muted)">
+        <div class="spin" style="display:inline-block;width:18px;height:18px;border:2px solid var(--border);border-top-color:var(--accent);border-radius:50%"></div>
+      </div>
+
+      <div x-show="!loading">
+
+        <!-- Current key status -->
+        <div class="card mb-4">
+          <div class="card-title">Current API key status</div>
+          <div class="key-status-row">
+            <span class="key-set-icon"
+              x-text="current.anthropic?.set ? '✓' : '✗'"
+              :style="'color:' + (current.anthropic?.set ? 'var(--green)' : 'var(--red)')"></span>
+            <div style="flex:1">
+              <div class="text-sm" style="color:var(--text-primary);font-weight:500">Anthropic (Claude)</div>
+              <div class="key-var" x-text="current.anthropic?.var"></div>
+            </div>
+            <span class="key-masked" x-show="current.anthropic?.set" x-text="current.anthropic?.masked"></span>
+            <span class="badge badge-red" x-show="!current.anthropic?.set">Not set</span>
+          </div>
+          <div class="key-status-row">
+            <span class="key-set-icon"
+              x-text="current.openai?.set ? '✓' : '○'"
+              :style="'color:' + (current.openai?.set ? 'var(--green)' : 'var(--text-muted)')"></span>
+            <div style="flex:1">
+              <div class="text-sm" style="color:var(--text-primary);font-weight:500">OpenAI (GPT)</div>
+              <div class="key-var" x-text="current.openai?.var"></div>
+            </div>
+            <span class="key-masked" x-show="current.openai?.set" x-text="current.openai?.masked"></span>
+            <span class="badge badge-muted" x-show="!current.openai?.set">Not set</span>
+          </div>
+        </div>
+
+        <!-- Update keys form -->
+        <div class="card mb-4">
+          <div class="card-title">Update API keys</div>
+          <p class="text-sm text-muted" style="margin-bottom:16px">Leave a field blank to keep the existing value. You need at least one key to run the pipeline.</p>
+
+          <div class="form-group">
+            <label class="form-label">Anthropic API key</label>
+            <input class="form-input" type="password"
+              x-model="form.anthropic_key"
+              placeholder="sk-ant-api03-…"
+              autocomplete="off"
+              @keydown.enter="save()">
+            <div class="form-hint">Get yours at console.anthropic.com</div>
+          </div>
+
+          <div class="form-group mb-0">
+            <label class="form-label">OpenAI API key <span style="font-weight:400;color:var(--text-muted)">(optional)</span></label>
+            <input class="form-input" type="password"
+              x-model="form.openai_key"
+              placeholder="sk-…"
+              autocomplete="off"
+              @keydown.enter="save()">
+            <div class="form-hint">Get yours at platform.openai.com</div>
+          </div>
+        </div>
+
+        <!-- Error -->
+        <div x-show="error" class="card mb-4" style="border-color:var(--red);color:var(--red)" x-text="error"></div>
+
+        <!-- Saved confirmation -->
+        <div x-show="saved" class="ready-banner mb-4">
+          <span>✓</span> API keys saved and loaded into the running pipeline.
+        </div>
+
+        <!-- Save button -->
+        <button class="btn btn-primary w-full" @click="save()" :disabled="saving">
+          <span x-show="saving" class="spin" style="width:14px;height:14px;border:2px solid rgba(255,255,255,0.4);border-top-color:#fff;border-radius:50%"></span>
+          <span x-show="!saving">Save keys</span>
+          <span x-show="saving">Saving…</span>
+        </button>
+
+        <div style="margin-top:24px;padding-top:16px;border-top:1px solid var(--border)">
+          <p class="text-sm text-muted">Other settings (Redis host, Docker socket, database) are configured in the <code style="font-size:11px;background:var(--bg-elevated);padding:1px 5px;border-radius:3px">.env</code> file at the project root and require a server restart to take effect.</p>
+        </div>
+      </div>
+    </div>
+  </div>
+  </template><!-- end settings view -->
+
+</div><!-- end app-shell -->
+</body>
+</html>
