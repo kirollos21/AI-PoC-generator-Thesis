@@ -138,10 +138,15 @@ class ReportingAgent(BaseAgent):
                 f.write(report_content)
 
             # Write structured JSON alongside markdown for the GUI report viewer.
+            # Augment the raw workflow_data with pre-computed report fields so the
+            # frontend can render them directly without re-deriving them.
             data_path = self.reports_dir / f"{workflow_id}_{timestamp}_data.json"
             try:
+                augmented = dict(workflow_data)
+                augmented["executive_summary"] = self._generate_executive_summary(workflow_data)
+                augmented["remediation_data"] = self._generate_remediation_data(workflow_data)
                 with open(data_path, 'w') as f:
-                    json.dump(workflow_data, f, default=str, indent=2)
+                    json.dump(augmented, f, default=str, indent=2)
             except Exception as _e:
                 self.logger.warning("gui_data_write_failed", error=str(_e))
 
@@ -377,7 +382,6 @@ class ReportingAgent(BaseAgent):
         validation = workflow_data.get("validation_result", {})
         exploit = workflow_data.get("exploit", {})
         session_summary = _resolve_session_summary(workflow_data)
-        refinement_history = workflow_data.get("refinement_history", [])
 
         validated = validation.get("success", False)
         severity = vuln_data.get("severity", "Unknown")
@@ -386,8 +390,7 @@ class ReportingAgent(BaseAgent):
         description = vuln_data.get("description", "")
         total_iterations = workflow_data.get("refinement_iteration", 0)
         generation_method = exploit.get("generation_method", "unknown")
-
-        parts = []
+        cve_id = cve_id_or(vuln_data)
 
         handle = workflow_data.get("environment_handle") or {}
         env_failed = (
@@ -395,62 +398,173 @@ class ReportingAgent(BaseAgent):
             and str(handle.get("status", "")).lower() not in ("ready", "")
         )
 
-        # One-paragraph summary
+        paragraphs = []
+
+        # ── Paragraph 1: Lead sentence — outcome, CVE, type, severity, CVSS ──
         if env_failed:
-            parts.append(
-                f"**Environment provisioning failed** for "
-                f"**{cve_id_or(vuln_data)}** ({vuln_type}), rated **{severity}** "
-                f"(CVSS {cvss}). No exploit was validated because the provisioner "
-                f"could not stand up a vulnerable target within the configured "
-                f"budget. This is distinct from an exploit that was developed and "
-                f"failed — see Section 6 for strategies attempted and diagnostics."
+            paragraphs.append(
+                f"This report covers a security assessment of {cve_id}, a {vuln_type} "
+                f"vulnerability rated {severity} with a CVSS score of {cvss}. "
+                f"The pipeline was unable to complete end-to-end exploitation because "
+                f"environment provisioning failed before a PoC could be generated or "
+                f"validated. The assessment outcome is therefore INCONCLUSIVE — not "
+                f"because the vulnerability was not present, but because no live target "
+                f"could be confirmed ready within the configured budget."
             )
         elif validated:
-            parts.append(
-                f"A working proof-of-concept exploit was developed and validated for "
-                f"**{cve_id_or(vuln_data)}** ({vuln_type}), rated **{severity}** "
-                f"(CVSS {cvss}). The exploit successfully demonstrated the vulnerability "
-                f"against the target environment."
+            evidence = validation.get("evidence", {})
+            confidence = evidence.get("confidence", None)
+            conf_str = f" (confidence: {confidence:.0%})" if isinstance(confidence, float) else ""
+            keywords = validation.get("success_indicators", {}).get("keywords_found", [])
+            kw_str = (
+                f" The validator matched {len(keywords)} success indicator(s): "
+                + ", ".join(f"'{k}'" for k in keywords[:5])
+                + ("." if len(keywords) <= 5 else f" and {len(keywords)-5} more.")
+            ) if keywords else "."
+            paragraphs.append(
+                f"This report documents a CONFIRMED exploitation of {cve_id}, a {vuln_type} "
+                f"vulnerability rated {severity} (CVSS {cvss}). A proof-of-concept "
+                f"exploit was developed and validated successfully against a live "
+                f"target environment{conf_str}.{kw_str}"
             )
         else:
-            parts.append(
-                f"An exploit was developed for **{cve_id_or(vuln_data)}** ({vuln_type}), "
-                f"rated **{severity}** (CVSS {cvss}). Validation against the target "
-                f"environment did not confirm successful exploitation."
+            paragraphs.append(
+                f"This report documents a security assessment of {cve_id}, a {vuln_type} "
+                f"vulnerability rated {severity} (CVSS {cvss}). A proof-of-concept "
+                f"exploit was developed and executed against a live target, but validation "
+                f"did not confirm successful exploitation. The vulnerability may still be "
+                f"present; the outcome reflects the limits of this automated assessment "
+                f"rather than a definitive proof of unexploitability."
             )
 
-        # Impact statement derived from description
-        if description:
-            impact_sentence = description[:300]
-            if len(description) > 300:
-                impact_sentence = impact_sentence.rsplit(" ", 1)[0] + "..."
-            parts.append(f"\n**Vulnerability Impact**: {impact_sentence}")
+        # ── Paragraph 2: Vulnerability context ──
+        vendor = vuln_data.get("affected_vendor", "")
+        product = vuln_data.get("affected_product", "")
+        versions = vuln_data.get("affected_versions", [])
+        affected_str = " ".join(filter(None, [vendor, product]))
+        version_str = (
+            f" Affected versions include: {', '.join(str(v) for v in versions[:4])}"
+            + ("." if len(versions) <= 4 else f" and others.")
+        ) if versions else ""
+        attack_vector_str = ""
+        vectors = analysis.get("attack_vectors", [])
+        if vectors:
+            v0 = vectors[0]
+            if isinstance(v0, dict):
+                vtype_str = v0.get("vector_type", "") or v0.get("type", "")
+                vdesc = v0.get("description", "")
+                if vtype_str and vdesc:
+                    attack_vector_str = f" The primary attack vector is {vtype_str}: {vdesc}"
+                elif vdesc:
+                    attack_vector_str = f" The primary attack vector: {vdesc}"
+        param = analysis.get("vulnerable_parameter", "")
+        param_str = f" The vulnerable parameter is `{param}`." if param else ""
+        if description or affected_str or version_str:
+            desc_excerpt = description[:400].rsplit(" ", 1)[0] + "..." if len(description) > 400 else description
+            ctx_parts = []
+            if desc_excerpt:
+                ctx_parts.append(desc_excerpt)
+            if affected_str:
+                ctx_parts.append(f"This affects {affected_str}.{version_str}")
+            if attack_vector_str:
+                ctx_parts.append(attack_vector_str.strip() + param_str)
+            if ctx_parts:
+                paragraphs.append(" ".join(ctx_parts))
 
-        # Key metrics
-        metrics = []
-        metrics.append(f"Vulnerability Type: {vuln_type}")
-        metrics.append(f"Severity: {severity} (CVSS {cvss})")
-        metrics.append(f"Exploit Validated: {'Yes' if validated else 'No'}")
-        metrics.append(f"Generation Method: {generation_method}")
-        if total_iterations > 0:
-            metrics.append(f"Refinement Iterations: {total_iterations}")
-
-        # Observations from agentic session
-        recon = []
+        # ── Paragraph 3: Pipeline activity ──
+        env_strategy = handle.get("strategy_used") or handle.get("strategy", "")
+        env_wallclock = handle.get("wallclock_seconds", 0)
+        env_attempts = handle.get("attempts_made", 0)
+        tool_calls = 0
+        approaches = []
         if isinstance(session_summary, dict):
-            recon = session_summary.get("reconnaissance", [])
-            observations = session_summary.get("observations", [])
-            if observations:
-                metrics.append(f"Key Observations: {len(observations)}")
+            tool_calls = session_summary.get("tool_call_count", 0)
+            approaches = session_summary.get("approaches_tried", [])
+        activity_parts = []
+        if env_strategy and not env_failed:
+            time_str = f" in {env_wallclock:.0f}s" if env_wallclock else ""
+            attempts_str = f" ({env_attempts} attempt(s))" if env_attempts > 1 else ""
+            activity_parts.append(
+                f"The vulnerable target was provisioned via the {env_strategy} "
+                f"strategy{time_str}{attempts_str}."
+            )
+        method_desc = _humanize_method(generation_method)
+        activity_parts.append(f"Exploit generation used: {method_desc}.")
+        if tool_calls > 0:
+            activity_parts.append(f"The exploit agent made {tool_calls} tool call(s) during the session.")
+        if total_iterations > 0:
+            activity_parts.append(f"The exploit went through {total_iterations} refinement iteration(s).")
+        if approaches:
+            activity_parts.append(
+                f"Approaches attempted: {'; '.join(approaches[:3])}"
+                + ("." if len(approaches) <= 3 else f"; and {len(approaches)-3} more.")
+            )
+        if activity_parts:
+            paragraphs.append(" ".join(activity_parts))
 
-        parts.append("\n**Key Metrics**:\n" + "\n".join(f"- {m}" for m in metrics))
+        # ── Paragraph 4: Outcome details ──
+        outcome_parts = []
+        evidence = validation.get("evidence", {})
+        reasoning = evidence.get("reasoning", "")
+        exit_code = evidence.get("exit_code")
+        if validated:
+            if exit_code is not None:
+                outcome_parts.append(f"The exploit exited with code {exit_code}.")
+            success_score = validation.get("success_score")
+            if success_score is not None:
+                outcome_parts.append(f"Success score: {success_score:.2f}.")
+            if reasoning:
+                # Trim the reasoning to a concise excerpt for the summary
+                reasoning_excerpt = reasoning[:400].rsplit(" ", 1)[0] + "..." if len(reasoning) > 400 else reasoning
+                outcome_parts.append(f"Validator assessment: {reasoning_excerpt}")
+        else:
+            failure_reason = ""
+            if isinstance(session_summary, dict):
+                failure_reason = session_summary.get("failure_reason", "")
+            if exit_code is not None:
+                outcome_parts.append(f"The exploit exited with code {exit_code}.")
+            if reasoning:
+                reasoning_excerpt = reasoning[:400].rsplit(" ", 1)[0] + "..." if len(reasoning) > 400 else reasoning
+                outcome_parts.append(f"Validator assessment: {reasoning_excerpt}")
+            if failure_reason and failure_reason not in reasoning:
+                outcome_parts.append(f"Session stopped because: {failure_reason}")
+            if not env_failed and not exploit.get("code"):
+                outcome_parts.append("No exploit code was produced by the generation stage.")
+        if outcome_parts:
+            paragraphs.append(" ".join(outcome_parts))
 
-        # Confidence from analyzer
-        confidence = analysis.get("confidence_score")
-        if confidence is not None:
-            parts.append(f"\n**Analysis Confidence**: {confidence:.0%}")
+        # ── Paragraph 5: Defender takeaway ──
+        if env_failed:
+            paragraphs.append(
+                f"Defenders should treat {cve_id} as unverified but potentially exploitable. "
+                f"Patching to the fixed version remains the recommended action regardless "
+                f"of this assessment outcome."
+            )
+        elif validated:
+            patch_comp = analysis.get("patch_completeness", "")
+            if patch_comp == "partial":
+                paragraphs.append(
+                    f"{cve_id} is confirmed exploitable in this environment. The vendor "
+                    f"patch is assessed as INCOMPLETE — additional mitigations beyond "
+                    f"patching are required. Prioritize immediate remediation and review "
+                    f"the Remediation tab for specific technical controls."
+                )
+            else:
+                paragraphs.append(
+                    f"{cve_id} is confirmed exploitable in this environment. "
+                    f"Organizations running affected {affected_str or 'software'} versions "
+                    f"should apply the vendor patch immediately and review the Remediation "
+                    f"tab for detection indicators and technical mitigations."
+                )
+        else:
+            paragraphs.append(
+                f"While exploitation was not confirmed in this run, {cve_id} carries a "
+                f"{severity} rating (CVSS {cvss}) and should be patched promptly. "
+                f"The failure to confirm exploitation does not imply the vulnerability "
+                f"is unexploitable in all environments."
+            )
 
-        return "\n".join(parts) + "\n"
+        return "\n\n".join(paragraphs) + "\n"
 
     # ------------------------------------------------------------------
     # 1. Vulnerability Profile
@@ -1185,6 +1299,179 @@ class ReportingAgent(BaseAgent):
         return "\n".join(parts)
 
     # ------------------------------------------------------------------
+    # Remediation Data (structured dict for GUI)
+    # ------------------------------------------------------------------
+
+    def _generate_remediation_data(self, workflow_data: dict) -> dict:
+        """
+        Return a structured remediation dict suitable for the GUI report viewer.
+
+        This is stored alongside the workflow JSON and surfaced in the
+        Remediation tab with typed sections (urgency, immediate actions,
+        detection indicators derived from what the exploit actually did, etc.).
+        """
+        analysis = workflow_data.get("analysis", {})
+        vuln_data = workflow_data.get("vulnerability_data", {})
+        validation = workflow_data.get("validation_result", {})
+        exploit = workflow_data.get("exploit", {})
+        session_summary = _resolve_session_summary(workflow_data)
+
+        validated = validation.get("success", False)
+        cvss_raw = vuln_data.get("cvss_score", "N/A")
+        try:
+            cvss_val = float(cvss_raw)
+        except (TypeError, ValueError):
+            cvss_val = 0.0
+        severity = vuln_data.get("severity", "Unknown").lower()
+        vuln_type = (
+            analysis.get("vulnerability_type")
+            or vuln_data.get("vulnerability_type", "")
+        ).lower()
+        cve_id = cve_id_or(vuln_data)
+        vendor = vuln_data.get("affected_vendor", "")
+        product = vuln_data.get("affected_product", "")
+        affected_str = " ".join(filter(None, [vendor, product])) or "the affected component"
+        patch_comp = analysis.get("patch_completeness", "")
+
+        # ── Urgency: derived from CVSS + confirmed exploitation ──
+        if validated or cvss_val >= 9.0:
+            urgency = "critical"
+        elif cvss_val >= 7.0:
+            urgency = "high"
+        elif cvss_val >= 4.0:
+            urgency = "medium"
+        else:
+            urgency = "low"
+
+        # ── Outcome context ──
+        if validated:
+            outcome_context = (
+                f"{cve_id} was confirmed exploitable in this assessment. A working "
+                f"proof-of-concept was executed against a live target, demonstrating "
+                f"real-world exploitability. This vulnerability requires immediate attention."
+            )
+        else:
+            outcome_context = (
+                f"{cve_id} was assessed but exploitation was not confirmed in this run. "
+                f"The vulnerability carries a CVSS score of {cvss_raw} ({vuln_data.get('severity','Unknown')}) "
+                f"and should be patched regardless of this outcome."
+            )
+
+        # ── Immediate actions ──
+        immediate_actions = [
+            f"Apply the vendor security patch for {affected_str} immediately — do not wait for scheduled maintenance.",
+            "Identify all instances of the affected component in your environment (check version with: vendor advisory).",
+            "Isolate or restrict network access to exposed instances until patching is complete.",
+            "Enable enhanced logging on affected services to detect exploitation attempts.",
+        ]
+        if validated:
+            immediate_actions.insert(0,
+                f"URGENT: {cve_id} exploitation was confirmed — escalate to incident response if any "
+                f"affected instances are internet-facing or handle sensitive data."
+            )
+        if patch_comp == "partial":
+            immediate_actions.append(
+                "The vendor patch is assessed as INCOMPLETE — apply the patch AND implement "
+                "the additional technical mitigations listed below."
+            )
+
+        # ── Patching guidance ──
+        versions = vuln_data.get("affected_versions", [])
+        version_str = (
+            f" Affected versions: {', '.join(str(v) for v in versions[:5])}."
+            if versions else ""
+        )
+        patching = (
+            f"Upgrade {affected_str} to a version that includes the security fix for {cve_id}.{version_str} "
+            f"Consult the vendor advisory and the References section for the exact fixed version. "
+        )
+        if patch_comp == "partial":
+            patching += (
+                "Note: the vendor patch is assessed as PARTIAL — residual attack surface "
+                "may remain even after patching. Review the technical mitigations below."
+            )
+        elif patch_comp == "complete":
+            patching += "The vendor patch is assessed as complete for this vulnerability."
+
+        # ── Technical mitigations (vuln-type specific) ──
+        technical_mitigations = _vuln_type_mitigations_list(vuln_type)
+        # Add specific recommendations from analyzer if available
+        recommendations = analysis.get("recommendations", [])
+        for r in recommendations[:5]:
+            if r not in technical_mitigations:
+                technical_mitigations.append(r)
+
+        # ── Detection indicators (derived from what the exploit actually did) ──
+        detection_indicators = []
+
+        # From attack surface analysis
+        vectors = analysis.get("attack_vectors", [])
+        param = analysis.get("vulnerable_parameter", "")
+        entry_points = analysis.get("entry_points", [])
+        if param:
+            detection_indicators.append(
+                f"Monitor HTTP requests containing unusual values in the '{param}' parameter."
+            )
+        if entry_points:
+            for ep in entry_points[:3]:
+                detection_indicators.append(
+                    f"Watch for anomalous traffic patterns on endpoint: {ep}"
+                )
+        for v in vectors[:2]:
+            if isinstance(v, dict) and v.get("description"):
+                detection_indicators.append(
+                    f"Indicator of attack vector — look for: {v['description'][:150]}"
+                )
+
+        # From session reconnaissance
+        if isinstance(session_summary, dict):
+            recon = session_summary.get("reconnaissance", [])
+            for r in recon[:3]:
+                if any(kw in str(r).lower() for kw in ["path", "endpoint", "url", "header", "param"]):
+                    detection_indicators.append(f"Reconnaissance pattern observed: {str(r)[:150]}")
+
+        # From confirmed exploit evidence (keywords matched during validation)
+        if validated:
+            evidence = validation.get("evidence", {})
+            keywords = validation.get("success_indicators", {}).get("keywords_found", [])
+            for kw in keywords[:5]:
+                detection_indicators.append(
+                    f"Success indicator '{kw}' appeared in exploit output — "
+                    f"alert if this string appears in application logs."
+                )
+            evidence_text = evidence.get("reasoning", "")
+            if evidence_text and len(evidence_text) > 50:
+                detection_indicators.append(
+                    f"Validator evidence summary: {evidence_text[:200]}"
+                )
+
+        # Vuln-type specific detection patterns
+        detection_indicators.extend(_vuln_type_detection_patterns(vuln_type))
+
+        # ── Monitoring recommendations ──
+        monitoring = [
+            f"Set up alerts for repeated failed authentication or authorization errors on {affected_str} endpoints.",
+            "Enable application-layer logging (access logs, error logs) with sufficient verbosity.",
+            "Consider deploying a WAF rule targeting the specific parameter or endpoint identified in this assessment.",
+            "Periodically re-run this pipeline against patched instances to confirm the fix is effective.",
+        ]
+        if validated:
+            monitoring.insert(0,
+                "Immediately review recent access logs for exploitation patterns matching the "
+                "detection indicators listed above — compromise may have already occurred."
+            )
+
+        return {
+            "urgency": urgency,
+            "outcome_context": outcome_context,
+            "immediate_actions": immediate_actions,
+            "patching": patching,
+            "technical_mitigations": technical_mitigations,
+            "detection_indicators": detection_indicators,
+            "monitoring": monitoring,
+        }
+
+    # ------------------------------------------------------------------
     # Appendix: Workflow Metadata
     # ------------------------------------------------------------------
 
@@ -1344,6 +1631,129 @@ def _score_bar(val: float) -> str:
 
 def _escape_md(text: str) -> str:
     return text.replace("|", "\\|").replace("\n", " ")
+
+
+def _vuln_type_mitigations_list(vuln_type: str) -> list:
+    """Return a list of technical mitigation strings for the vuln type."""
+    guides: dict[str, list] = {
+        "sql": [
+            "Use parameterized queries / prepared statements exclusively — never concatenate user input into SQL.",
+            "Apply principle of least privilege to database accounts used by the application.",
+            "Implement input validation (allowlist expected values) at the application boundary.",
+            "Deploy WAF rules targeting common SQL injection patterns.",
+        ],
+        "xss": [
+            "Implement context-aware output encoding for all user-supplied data rendered in HTML.",
+            "Deploy a Content-Security-Policy (CSP) header to restrict script execution origins.",
+            "Set HttpOnly and Secure flags on all session cookies.",
+            "Sanitize and validate user input on both client and server side.",
+        ],
+        "rce": [
+            "Eliminate all dynamic command construction that incorporates user input.",
+            "Apply strict allowlisting for permitted operations and restrict execution contexts.",
+            "Use sandboxing or containerization to isolate execution environments.",
+            "Restrict process execution permissions via seccomp / AppArmor profiles.",
+        ],
+        "command": [
+            "Use language-native APIs instead of shell commands wherever possible.",
+            "If shell commands are unavoidable, use parameterized execution (not string interpolation).",
+            "Apply strict input validation — allowlist expected values, reject everything else.",
+            "Run services with minimal OS-level privileges.",
+        ],
+        "path": [
+            "Canonicalize all file paths and validate them against an allowed base directory.",
+            "Reject any input containing '../', null bytes, or URL-encoded variants.",
+            "Use chroot / jail environments for file-serving components.",
+            "Apply OS-level access controls to restrict access to sensitive directories.",
+        ],
+        "directory": [
+            "Canonicalize all file paths and validate them against an allowed base directory.",
+            "Reject any input containing '../', null bytes, or URL-encoded variants.",
+            "Use chroot / jail environments for file-serving components.",
+            "Apply OS-level access controls to restrict access to sensitive directories.",
+        ],
+        "ssrf": [
+            "Implement strict URL allowlisting for all outbound HTTP requests made by the application.",
+            "Block requests to internal/private IP ranges (RFC 1918) and metadata endpoints (169.254.x.x).",
+            "Disable unnecessary URL schemes (file://, gopher://, dict://, etc.).",
+            "Use network segmentation to prevent the application server from reaching internal services.",
+        ],
+        "deserial": [
+            "Avoid deserializing untrusted data in any format that supports arbitrary object instantiation.",
+            "Use safe serialization formats (JSON with a schema) instead of native object serialization.",
+            "Implement type allowlists for deserialization — reject unexpected class types.",
+            "Run deserialization in isolated, sandboxed environments with minimal permissions.",
+        ],
+        "auth": [
+            "Implement centralized authentication and authorization checks that cannot be bypassed.",
+            "Apply defense-in-depth — multiple auth verification layers at different tiers.",
+            "Audit all endpoints for missing or bypassable authorization gates.",
+            "Implement secure session management and rotate tokens on privilege escalation.",
+        ],
+        "bypass": [
+            "Implement centralized security checks that cannot be circumvented by alternative paths.",
+            "Apply defense-in-depth with multiple verification layers.",
+            "Audit all code paths for security bypass opportunities.",
+            "Use framework-level security middleware rather than ad-hoc per-endpoint checks.",
+        ],
+    }
+    for key, items in guides.items():
+        if key in vuln_type:
+            return list(items)
+    return [
+        "Apply the vendor-recommended security patch immediately.",
+        "Review input handling code for unvalidated user-controlled data.",
+        "Implement principle of least privilege across all application components.",
+        "Conduct a targeted code review of the affected component.",
+    ]
+
+
+def _vuln_type_detection_patterns(vuln_type: str) -> list:
+    """Return detection indicators specific to a vulnerability type."""
+    patterns: dict[str, list] = {
+        "sql": [
+            "Watch for SQL error strings in HTTP responses: 'syntax error', 'ORA-', 'MySQL server has gone away'.",
+            "Alert on anomalous query patterns in database slow-query logs (e.g. UNION SELECT, SLEEP, BENCHMARK).",
+            "Monitor for excessively long parameter values or values containing single quotes.",
+        ],
+        "xss": [
+            "Watch for <script>, javascript:, onerror=, or base64-encoded payloads in request parameters.",
+            "Monitor Content-Security-Policy violation reports from browsers.",
+            "Alert on responses that reflect user-supplied HTML tags back to the client.",
+        ],
+        "rce": [
+            "Watch for unexpected child processes spawned by the web application worker (e.g. /bin/sh, cmd.exe).",
+            "Monitor for outbound connections from the application server to unusual external hosts.",
+            "Alert on new files created in system directories or application temp paths during request handling.",
+        ],
+        "command": [
+            "Watch for unexpected child processes spawned by the web application worker.",
+            "Monitor system calls for exec(), popen(), or similar APIs called from the application process.",
+            "Alert on shell metacharacters (;, |, &&, ``, $()) in request parameters.",
+        ],
+        "ssrf": [
+            "Monitor outbound HTTP connections from the application server to internal IP ranges.",
+            "Watch for requests to cloud metadata endpoints (169.254.169.254, fd00:ec2::254).",
+            "Alert on DNS lookups for internal hostnames originating from the application server.",
+        ],
+        "path": [
+            "Watch for '../', '%2e%2e', or '..%2f' patterns in request paths or parameters.",
+            "Monitor file system access logs for reads outside the expected application document root.",
+            "Alert on requests for sensitive system files (/etc/passwd, /etc/shadow, web.config).",
+        ],
+        "deserial": [
+            "Watch for unusually large or binary-encoded request bodies.",
+            "Monitor for unexpected class instantiation or reflection API calls in application logs.",
+            "Alert on Java serialized object magic bytes (0xACED 0x0005) or pickled Python data in requests.",
+        ],
+    }
+    for key, items in patterns.items():
+        if key in vuln_type:
+            return list(items)
+    return [
+        "Monitor application error logs for anomalous patterns coinciding with incoming requests.",
+        "Alert on repeated 4xx/5xx responses that may indicate probing or fuzzing activity.",
+    ]
 
 
 def _vuln_type_guidance(vuln_type: str) -> str:

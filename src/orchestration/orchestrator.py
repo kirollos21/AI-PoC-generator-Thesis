@@ -6,6 +6,7 @@ coordinating all other agents and managing workflow execution.
 """
 
 import asyncio
+import subprocess
 import uuid
 from datetime import datetime, timezone
 from typing import Any, Optional
@@ -837,6 +838,9 @@ class Orchestrator(BaseAgent):
                         workflow_id=state_machine.context.workflow_id,
                         path=str(trace_path),
                     )
+                # Tear down Docker environment — workflow is permanently terminal
+                await asyncio.to_thread(self._teardown_env, state_machine.context.workflow_id)
+                self._active_workflows.pop(state_machine.context.workflow_id, None)
 
     async def _start_analysis(self, state_machine: WorkflowStateMachine) -> None:
         """Start analysis phase with AnalyzerAgent."""
@@ -1887,6 +1891,39 @@ class Orchestrator(BaseAgent):
         except Exception as e:
             self.logger.error("store_workflow_failed", error=str(e))
 
+    def _teardown_env(self, workflow_id: str) -> None:
+        """Kill all Docker containers and networks created for this workflow.
+
+        Uses the same name prefix that ComposeRuntime stamps on every container
+        (``poc-wf-<slug>-``), so this works regardless of which strategy was
+        used, how many attempt rounds ran, or whether compose files still exist.
+        Runs synchronously — keep it on the fast path by using short timeouts.
+        """
+        slug = "".join(ch if ch.isalnum() else "-" for ch in workflow_id.lower()).strip("-") or "x"
+        prefix = f"poc-wf-{slug}-"
+        try:
+            r = subprocess.run(
+                ["docker", "ps", "-aq", "--filter", f"name={prefix}"],
+                capture_output=True, text=True, timeout=10,
+            )
+            ids = [i for i in (r.stdout or "").split() if i]
+            if ids:
+                subprocess.run(["docker", "rm", "-f", *ids], capture_output=True, text=True, timeout=30)
+                self.logger.info("workflow_containers_removed", workflow_id=workflow_id, count=len(ids))
+        except Exception as _ce:
+            self.logger.warning("container_teardown_failed", workflow_id=workflow_id, error=str(_ce))
+        try:
+            r = subprocess.run(
+                ["docker", "network", "ls", "-q", "--filter", f"name={prefix}"],
+                capture_output=True, text=True, timeout=10,
+            )
+            net_ids = [i for i in (r.stdout or "").split() if i]
+            if net_ids:
+                subprocess.run(["docker", "network", "rm", *net_ids], capture_output=True, text=True, timeout=15)
+                self.logger.info("workflow_networks_removed", workflow_id=workflow_id, count=len(net_ids))
+        except Exception as _ne:
+            self.logger.warning("network_teardown_failed", workflow_id=workflow_id, error=str(_ne))
+
     async def _cleanup_workflow_state(self, workflow_id: str) -> None:
         """
         Clean up workflow-specific state in agents after workflow completion.
@@ -1897,6 +1934,9 @@ class Orchestrator(BaseAgent):
         try:
             # Cancel any lingering watchdog before removing the state machine
             self._cancel_phase_watchdog(workflow_id)
+
+            # Tear down Docker environment for this workflow
+            await asyncio.to_thread(self._teardown_env, workflow_id)
 
             # Flush pipeline trace to file (agentic tool calls, refinement loops)
             trace_path = flush_trace(workflow_id)

@@ -8,6 +8,7 @@ status, and provides lookups for the WebSocket and REST handlers.
 
 import asyncio
 import os
+import re
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -43,6 +44,8 @@ class RunRecord:
     workflow_id: Optional[str] = None
     report_path: Optional[str] = None
     report_data_path: Optional[str] = None
+    events_path: Optional[str] = None          # persisted JSONL event log
+    validation_success: Optional[bool] = None  # True only if exploit was confirmed
 
     started_at: float = field(default_factory=time.time)
     completed_at: Optional[float] = None
@@ -61,12 +64,14 @@ class RunRecord:
             "workflow_id": self.workflow_id,
             "report_path": self.report_path,
             "report_data_path": self.report_data_path,
+            "events_path": self.events_path,
             "started_at": datetime.fromtimestamp(self.started_at, tz=timezone.utc).isoformat(),
             "completed_at": (
                 datetime.fromtimestamp(self.completed_at, tz=timezone.utc).isoformat()
                 if self.completed_at else None
             ),
             "elapsed_seconds": self.elapsed,
+            "validation_success": self.validation_success,
             "config": {
                 k: v for k, v in self.config.items()
                 if k not in ("github_token",)  # don't expose secrets
@@ -257,11 +262,16 @@ class RunManager:
                     record.report_data_path = self._find_report_file(
                         record.workflow_id, suffix="_data.json"
                     )
-                await event_bus.publish(run_id, {
-                    "type": "run_failed",
-                    "run_id": run_id,
-                    "message": f"Pipeline failed: {record.error}",
-                })
+            # Read exploit validation outcome from the final report data
+            if record.report_data_path:
+                try:
+                    import json as _json
+                    with open(record.report_data_path) as _f:
+                        _rdata = _json.load(_f)
+                    _val = _rdata.get("validation_result") or {}
+                    record.validation_success = _val.get("success")
+                except Exception:
+                    pass
 
         except asyncio.CancelledError:
             record.status = "cancelled"
@@ -314,7 +324,72 @@ class RunManager:
                     await pipeline.shutdown()
                 except Exception as _se:
                     logger.warning("pipeline_shutdown_failed", run_id=run_id, error=str(_se))
+            # Persist event log and partial data BEFORE close_run() wipes the buffer
+            _ep = self._persist_events(run_id, record)
+            if _ep:
+                record.events_path = _ep
+            if not record.report_data_path and record.status != "cancelled":
+                self._write_partial_data(run_id, record)
             await event_bus.close_run(run_id)
+
+    def _persist_events(self, run_id: str, record: RunRecord) -> Optional[str]:
+        """Snapshot the in-memory event buffer to disk before close_run() clears it."""
+        try:
+            import json as _json
+            from src.gui.event_bus import event_bus as _eb
+            buf = list(_eb._buffers.get(run_id, []))
+            if not buf:
+                return None
+            self.reports_dir.mkdir(exist_ok=True)
+            wid = record.workflow_id or run_id
+            path = self.reports_dir / f"{wid}_events.jsonl"
+            with open(path, "w") as f:
+                for ev in buf:
+                    f.write(_json.dumps(ev, default=str) + "\n")
+            logger.info("events_persisted", run_id=run_id, count=len(buf), path=str(path))
+            return str(path)
+        except Exception as _pe:
+            logger.warning("events_persist_failed", run_id=run_id, error=str(_pe))
+            return None
+
+    def _write_partial_data(self, run_id: str, record: RunRecord) -> None:
+        """Write a minimal _data.json from event-bus slices for runs that never reached reporting."""
+        try:
+            import json as _json
+            from src.gui.event_bus import event_bus as _eb
+            snapshot = _eb.get_live_snapshot(run_id)
+            slices = snapshot.get("slices", {})
+            partial: dict[str, Any] = {
+                "workflow_id": record.workflow_id or run_id,
+                "cve_id": record.cve_id,
+                "status": record.status,
+                "error": record.error,
+                "_partial": True,
+            }
+            slice_map = {
+                "vulnerability": "vulnerability_data",
+                "analysis": "analysis",
+                "environment": "environment_handle",
+                "exploit": "exploit",
+                "validation": "validation_result",
+            }
+            has_data = False
+            for sname, key in slice_map.items():
+                if sname in slices and slices[sname].get("data"):
+                    partial[key] = slices[sname]["data"]
+                    has_data = True
+            if not has_data and not record.error:
+                return
+            self.reports_dir.mkdir(exist_ok=True)
+            timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+            wid = record.workflow_id or run_id
+            path = self.reports_dir / f"{wid}_{timestamp}_data.json"
+            with open(path, "w") as f:
+                _json.dump(partial, f, default=str, indent=2)
+            record.report_data_path = str(path)
+            logger.info("partial_data_written", run_id=run_id, path=str(path))
+        except Exception as _ppe:
+            logger.warning("partial_data_write_failed", run_id=run_id, error=str(_ppe))
 
     def _find_report_file(self, workflow_id: str, suffix: str) -> Optional[str]:
         if not workflow_id:
@@ -334,16 +409,49 @@ class RunManager:
                     wdata = _json.load(f)
                 wid = wdata.get("workflow_id", data_file.stem)
                 cve_id = wdata.get("cve_id", "unknown")
-                # Use file mtime as a proxy for completion time
+
+                # Determine run status from the workflow status in the report
+                wstatus = wdata.get("status", "")
+                if wstatus and "failed" in wstatus:
+                    run_status = "failed"
+                else:
+                    run_status = "completed"
+
+                # Determine exploit outcome
+                val = wdata.get("validation_result") or {}
+                val_success: Optional[bool] = val.get("success")
+
+                # Parse accurate start time from the created_at field written by the workflow
                 mtime = data_file.stat().st_mtime
+                started_at: float = mtime - 60  # fallback
+                if wdata.get("created_at"):
+                    try:
+                        dt = datetime.fromisoformat(wdata["created_at"])
+                        started_at = dt.timestamp()
+                    except Exception:
+                        pass
+
+                # Parse accurate completion time from the filename timestamp (UTC)
+                completed_at: float = mtime
+                m = re.search(r"_(\d{8})_(\d{6})_data\.json$", data_file.name)
+                if m:
+                    try:
+                        dt = datetime.strptime(
+                            m.group(1) + m.group(2), "%Y%m%d%H%M%S"
+                        ).replace(tzinfo=timezone.utc)
+                        completed_at = dt.timestamp()
+                    except Exception:
+                        pass
+
                 rec = RunRecord(
                     run_id=wid,  # use workflow_id as run_id for historical entries
                     cve_id=cve_id,
                     config={"cve_id": cve_id},
-                    status="completed",
+                    status=run_status,
                     workflow_id=wid,
-                    started_at=mtime - 60,  # rough estimate
-                    completed_at=mtime,
+                    validation_success=val_success,
+                    started_at=started_at,
+                    completed_at=completed_at,
                     report_data_path=str(data_file),
                 )
                 md = data_file.with_suffix("").with_suffix("").with_name(
@@ -356,6 +464,10 @@ class RunManager:
                         md = matches[0]
                 if md.exists():
                     rec.report_path = str(md)
+                # Load companion events log if present
+                for evp in self.reports_dir.glob(f"{wid}_events.jsonl"):
+                    rec.events_path = str(evp)
+                    break
                 if wid not in self.runs:
                     self.runs[wid] = rec
             except Exception:

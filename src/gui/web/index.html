@@ -70,8 +70,8 @@
       </div>
       <div class="stat-card">
         <div class="stat-label">Exploits confirmed</div>
-        <div class="stat-value success" x-text="stats.completed"></div>
-        <div class="stat-sub" x-text="stats.successRate + '% success'"></div>
+        <div class="stat-value success" x-text="stats.confirmed"></div>
+        <div class="stat-sub" x-text="stats.successRate + '% confirm rate'"></div>
       </div>
       <div class="stat-card">
         <div class="stat-label">Failed</div>
@@ -394,8 +394,9 @@
           <span class="text-sm text-muted text-mono" x-show="elapsedDisplay" x-text="elapsedDisplay"></span>
         </div>
         <div class="flex gap-2">
-          <button class="btn btn-secondary btn-sm" x-show="completed && workflowState === 'completed'"
-            @click="$store.app.go('/report/' + run_id)">View Report →</button>
+          <button class="btn btn-secondary btn-sm" x-show="completed && run?.report_data_path"
+            @click="$store.app.go('/report/' + run_id)"
+            x-text="workflowState === 'completed' ? 'View Report →' : 'View Partial Report →'"></button>
           <button class="btn btn-danger btn-sm" x-show="!completed" @click="cancelRun()">Cancel</button>
         </div>
       </div>
@@ -414,7 +415,7 @@
       <!-- Two-column: activity + insights/artifacts -->
       <div class="run-layout">
         <!-- Activity -->
-        <div class="card">
+        <div class="card activity-card">
           <div class="flex items-center justify-between mb-3">
             <div class="card-title" style="margin-bottom:0">Pipeline Activity</div>
             <button class="btn btn-ghost btn-sm" @click="showRaw = !showRaw">
@@ -821,6 +822,23 @@
         </div>
       </div>
 
+      <!-- Partial report notice — shown when the pipeline failed before reporting -->
+      <div class="card mb-4" x-show="data._partial"
+        style="border-color:var(--amber)">
+        <div class="flex items-start gap-3">
+          <span style="font-size:20px;flex-shrink:0">⚠</span>
+          <div style="flex:1">
+            <div style="font-weight:600;color:var(--amber);margin-bottom:4px">
+              Partial report — pipeline did not complete
+            </div>
+            <p class="text-sm" style="color:var(--text-secondary);line-height:1.6;margin:0"
+              x-text="'The pipeline stopped' + (data.error ? ' with error: ' + data.error : ' before the reporting stage.') + ' Only data collected up to the failure point is shown below.'"></p>
+          </div>
+          <button class="btn btn-secondary btn-sm" style="flex-shrink:0"
+            @click="$store.app.go('/run/' + run_id)">← Activity log</button>
+        </div>
+      </div>
+
       <!-- Run timeline strip: the high-level story without
            making the reviewer pivot between tabs. Each segment
            is clickable and jumps to the corresponding tab. -->
@@ -944,6 +962,14 @@
           <span class="badge"
             :class="analysis.patch_completeness === 'complete' ? 'badge-green' : analysis.patch_completeness === 'partial' ? 'badge-amber' : 'badge-muted'"
             x-text="analysis.patch_completeness"></span>
+          <p class="text-sm mt-2" style="color:var(--text-secondary);line-height:1.6"
+            x-show="analysis.patch_completeness === 'complete'">
+            The vendor patch fully addresses this vulnerability. Apply the latest version to remediate.
+          </p>
+          <p class="text-sm mt-2" style="color:var(--amber);line-height:1.6"
+            x-show="analysis.patch_completeness === 'partial'">
+            The vendor patch does not fully close this vulnerability. Additional mitigations are required beyond patching.
+          </p>
         </div>
       </div>
 
@@ -1128,6 +1154,13 @@
           </div>
         </div>
 
+        <!-- Validator analysis (LLM reasoning — most important field) -->
+        <div class="card mb-4" x-show="validation.evidence?.reasoning">
+          <div class="card-title">Validator analysis</div>
+          <p class="text-sm" style="color:var(--text-secondary);line-height:1.7;white-space:pre-wrap"
+            x-text="validation.evidence?.reasoning"></p>
+        </div>
+
         <!-- Success indicators -->
         <div class="card mb-4" x-show="(validation.success_indicators?.keywords_found || []).length">
           <div class="card-title">Success indicators matched</div>
@@ -1154,6 +1187,13 @@
         <!-- Enhanced monitoring -->
         <div class="card" x-show="validation.enhanced_evidence || validation.monitoring_data">
           <div class="card-title">Enhanced monitoring</div>
+          <p class="text-sm text-muted mb-3" style="line-height:1.6">
+            Enhanced monitoring instruments the Docker sandbox to capture side-channel evidence
+            beyond stdout/stderr — network connections, file system changes, new processes, and
+            system calls. If all indicators below show zero or false, the exploit either did not
+            produce observable side-effects, or the monitoring probes were not triggered during
+            the exploit's execution window.
+          </p>
           <table class="data-table" x-show="monitoringRows.length">
             <tbody>
               <template x-for="(r, i) in monitoringRows" :key="i">
@@ -1165,7 +1205,7 @@
             </tbody>
           </table>
           <div class="text-sm text-muted" x-show="!monitoringRows.length">
-            Monitoring data captured but contained no scalar fields to summarize.
+            No scalar monitoring fields to display. Use the raw payload toggle below to inspect the full monitoring data.
           </div>
           <div class="mt-2">
             <button class="btn btn-ghost btn-sm" @click="showMonitoringRaw = !showMonitoringRaw"
@@ -1370,18 +1410,92 @@
 
       <!-- ── Remediation tab ───────────────────────────────── -->
       <div x-show="activeTab === 'remediation'">
-        <div class="card mb-4">
-          <div class="card-title">Recommendations</div>
-          <ul style="margin:0;padding-left:18px" x-show="Array.isArray(remediation) && remediation.length">
-            <template x-for="(rec, i) in remediation" :key="i">
-              <li class="text-sm" style="color:var(--text-secondary);margin-bottom:8px;line-height:1.6" x-text="rec"></li>
-            </template>
-          </ul>
-          <p x-show="!Array.isArray(remediation) && remediation"
-            class="text-sm" style="color:var(--text-secondary);white-space:pre-wrap" x-text="remediation"></p>
-          <p x-show="(!remediation || (Array.isArray(remediation) && !remediation.length))"
-            class="text-sm text-muted">No specific recommendations recorded.</p>
-        </div>
+
+        <!-- Structured remediation_data view (new runs) -->
+        <template x-if="remediationData">
+          <div>
+            <!-- Urgency banner -->
+            <div class="card mb-4" :style="'border-color:' + (remediationData.urgency === 'critical' ? 'var(--red)' : remediationData.urgency === 'high' ? 'var(--amber)' : remediationData.urgency === 'medium' ? '#f59e0b' : 'var(--border)')">
+              <div class="flex items-center gap-3">
+                <span style="font-size:22px"
+                  x-text="remediationData.urgency === 'critical' ? '🔴' : remediationData.urgency === 'high' ? '🟠' : remediationData.urgency === 'medium' ? '🟡' : '🟢'"></span>
+                <div>
+                  <div style="font-weight:700;font-size:15px;text-transform:uppercase"
+                    :style="'color:' + (remediationData.urgency === 'critical' ? 'var(--red)' : remediationData.urgency === 'high' ? 'var(--amber)' : 'var(--text-primary)')"
+                    x-text="'Urgency: ' + (remediationData.urgency || '').toUpperCase()"></div>
+                  <p class="text-sm" style="color:var(--text-secondary);margin:4px 0 0;line-height:1.6"
+                    x-text="remediationData.outcome_context"></p>
+                </div>
+              </div>
+            </div>
+
+            <!-- Immediate Actions -->
+            <div class="card mb-4">
+              <div class="card-title">Immediate actions</div>
+              <ol style="margin:0;padding-left:20px">
+                <template x-for="(action, i) in (remediationData.immediate_actions || [])" :key="i">
+                  <li class="text-sm" style="color:var(--text-secondary);margin-bottom:10px;line-height:1.6" x-text="action"></li>
+                </template>
+              </ol>
+            </div>
+
+            <!-- Patching -->
+            <div class="card mb-4" x-show="remediationData.patching">
+              <div class="card-title">Patching</div>
+              <p class="text-sm" style="color:var(--text-secondary);line-height:1.6" x-text="remediationData.patching"></p>
+            </div>
+
+            <!-- Technical Mitigations -->
+            <div class="card mb-4" x-show="(remediationData.technical_mitigations || []).length">
+              <div class="card-title">Technical mitigations</div>
+              <ul style="margin:0;padding-left:18px">
+                <template x-for="(m, i) in (remediationData.technical_mitigations || [])" :key="i">
+                  <li class="text-sm" style="color:var(--text-secondary);margin-bottom:8px;line-height:1.6" x-text="m"></li>
+                </template>
+              </ul>
+            </div>
+
+            <!-- Detection Indicators -->
+            <div class="card mb-4" x-show="(remediationData.detection_indicators || []).length">
+              <div class="card-title">Detection indicators</div>
+              <p class="text-sm text-muted mb-3" style="line-height:1.6">
+                The following patterns are derived from what the exploit actually did — use them
+                to hunt for evidence of exploitation in your logs and SIEM.
+              </p>
+              <ul style="margin:0;padding-left:18px">
+                <template x-for="(ind, i) in (remediationData.detection_indicators || [])" :key="i">
+                  <li class="text-sm" style="color:var(--text-secondary);margin-bottom:8px;line-height:1.6;font-family:monospace;font-size:11.5px" x-text="ind"></li>
+                </template>
+              </ul>
+            </div>
+
+            <!-- Monitoring -->
+            <div class="card mb-4" x-show="(remediationData.monitoring || []).length">
+              <div class="card-title">Ongoing monitoring</div>
+              <ul style="margin:0;padding-left:18px">
+                <template x-for="(m, i) in (remediationData.monitoring || [])" :key="i">
+                  <li class="text-sm" style="color:var(--text-secondary);margin-bottom:8px;line-height:1.6" x-text="m"></li>
+                </template>
+              </ul>
+            </div>
+          </div>
+        </template>
+
+        <!-- Fallback: legacy flat recommendations (older runs without remediation_data) -->
+        <template x-if="!remediationData">
+          <div class="card mb-4">
+            <div class="card-title">Recommendations</div>
+            <ul style="margin:0;padding-left:18px" x-show="Array.isArray(remediation) && remediation.length">
+              <template x-for="(rec, i) in remediation" :key="i">
+                <li class="text-sm" style="color:var(--text-secondary);margin-bottom:8px;line-height:1.6" x-text="rec"></li>
+              </template>
+            </ul>
+            <p x-show="!Array.isArray(remediation) && remediation"
+              class="text-sm" style="color:var(--text-secondary);white-space:pre-wrap" x-text="remediation"></p>
+            <p x-show="(!remediation || (Array.isArray(remediation) && !remediation.length))"
+              class="text-sm text-muted">No specific recommendations recorded.</p>
+          </div>
+        </template>
 
         <!-- References -->
         <div class="card" x-show="references.length">

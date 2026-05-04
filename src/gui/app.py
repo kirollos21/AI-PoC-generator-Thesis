@@ -255,6 +255,31 @@ async def get_report_data(run_id: str, rm: RunManager = Depends(get_run_manager)
         raise HTTPException(500, detail=f"Failed to read report: {exc}")
 
 
+# ── Persisted event log ────────────────────────────────────────────────
+@app.get("/api/gui/runs/{run_id}/events")
+async def get_run_events(run_id: str, rm: RunManager = Depends(get_run_manager)):
+    """Return the persisted event log for a completed/failed/cancelled run."""
+    rec = rm.get(run_id)
+    if not rec:
+        raise HTTPException(404, detail="Run not found")
+    events_path = rec.events_path
+    if not events_path or not Path(events_path).exists():
+        return []
+    events = []
+    with open(events_path) as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                ev = json.loads(line)
+                if ev.get("type") not in ("_eof", "heartbeat"):
+                    events.append(ev)
+            except Exception:
+                pass
+    return events
+
+
 # ── Live snapshot (mid-run state) ──────────────────────────────────────
 @app.get("/api/gui/runs/{run_id}/live")
 async def get_live_snapshot(run_id: str, rm: RunManager = Depends(get_run_manager)):

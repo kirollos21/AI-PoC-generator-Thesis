@@ -446,20 +446,20 @@ function historyView() {
     get stats() {
       const runs = this.runs;
       const total = runs.length;
-      const completed = runs.filter(r => r.status === 'completed').length;
+      const confirmed = runs.filter(r => r.validation_success === true).length;
       const failed = runs.filter(r => r.status === 'failed' || r.status === 'cancelled').length;
       const running = runs.filter(r => r.status === 'running' || r.status === 'initializing').length;
-      const completedRuns = runs.filter(r => r.status === 'completed' && r.elapsed_seconds);
-      const avgSec = completedRuns.length
-        ? completedRuns.reduce((a, r) => a + (r.elapsed_seconds || 0), 0) / completedRuns.length
+      const finishedRuns = runs.filter(r => r.status === 'completed' && r.elapsed_seconds);
+      const avgSec = finishedRuns.length
+        ? finishedRuns.reduce((a, r) => a + (r.elapsed_seconds || 0), 0) / finishedRuns.length
         : 0;
       const successRate = total - running > 0
-        ? Math.round((completed / Math.max(1, total - running)) * 100)
+        ? Math.round((confirmed / Math.max(1, total - running)) * 100)
         : 0;
       const last = runs[0]?.started_at;
       return {
         total,
-        completed,
+        confirmed,
         failed,
         running,
         successRate,
@@ -689,6 +689,7 @@ function runView() {
     ws: null,
     events: [],       // user-facing milestones
     _seenMilestones: new Set(),  // dedup key: "message|timestamp"
+    _stepCounter: 0,  // renumbers backend step messages sequentially
     rawLogs: [],      // all events
     showRaw: false,
     wsStatus: 'connecting',  // connecting | live | reconnecting | closed
@@ -752,7 +753,7 @@ function runView() {
 
       this.loading = false;
       this._startElapsedTicker();
-      this._connect();
+      await this._connect();
     },
 
     _startElapsedTicker() {
@@ -774,10 +775,23 @@ function runView() {
       return 'initializing';
     },
 
-    _connect() {
+    async _connect() {
       if (['completed', 'failed', 'cancelled'].includes(this.run?.status)) {
         this.completed = true;
         this.wsStatus = 'closed';
+        // Replay persisted events so the activity feed is populated for historical runs
+        try {
+          const events = await API.get(`/api/gui/runs/${this.run_id}/events`);
+          for (const ev of events) {
+            this._onEvent(ev);
+          }
+        } catch (_e) {
+          // No persisted log — run was started before event persistence was added
+        }
+        // Synthesise a final run_status from the loaded record so workflowState is correct
+        if (this.run) {
+          this._onEvent({ type: 'run_status', ...this.run });
+        }
         return;
       }
       this.wsStatus = 'connecting';
@@ -904,12 +918,23 @@ function runView() {
 
     _addMilestone(message, level, timestamp) {
       const ts = timestamp || new Date().toISOString();
+      // Dedup on original message + timestamp before any renumbering so that
+      // reconnect replays (same message, same ts) are correctly suppressed.
       const key = `${message}|${ts}`;
       if (this._seenMilestones.has(key)) return;
       this._seenMilestones.add(key);
-      const displayMessage = humanizeMsg(message);
+
+      // Renumber "Step N: …" messages to be strictly sequential.
+      // The backend's internal counter can repeat or skip numbers.
+      let normalizedMessage = message;
+      if (/^Step \d+:/.test(message)) {
+        this._stepCounter++;
+        normalizedMessage = message.replace(/^Step \d+:/, `Step ${this._stepCounter}:`);
+      }
+
+      const displayMessage = humanizeMsg(normalizedMessage);
       const icon = milestoneIcon({ message: displayMessage, level });
-      this.events.push({ message, displayMessage, icon, level, timestamp: ts });
+      this.events.push({ message: normalizedMessage, displayMessage, icon, level, timestamp: ts });
       if (this.events.length > 200) this.events.shift();
       this.$nextTick(() => {
         const feed = document.querySelector('.milestone-feed');
@@ -1260,6 +1285,10 @@ function reportView() {
 
     get remediation() {
       return this.data?.remediation_guidance || this.data?.analysis?.recommendations || [];
+    },
+
+    get remediationData() {
+      return this.data?.remediation_data || null;
     },
 
     get references() { return this.vuln?.references || []; },

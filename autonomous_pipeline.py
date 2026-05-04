@@ -211,6 +211,17 @@ class AutonomousPipeline:
                 self.logger.info("pipeline_trace_flushed_on_shutdown", path=str(p))
                 print(f"\nPipeline trace written: {p}")
 
+            # Tear down Docker containers for the current workflow.  The
+            # orchestrator does this when its own state machine reaches a
+            # terminal state, but on timeout or external cancellation the
+            # poll loop exits before that happens, leaving containers running.
+            # Re-running teardown on an already-cleaned workflow is a no-op.
+            if self.current_workflow_id and self.orchestrator:
+                try:
+                    self.orchestrator._teardown_env(self.current_workflow_id)
+                except Exception as _te:
+                    self.logger.warning("shutdown_teardown_failed", error=str(_te))
+
             if self.orchestrator:
                 await self.orchestrator.stop()
 
