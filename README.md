@@ -177,7 +177,27 @@ See `docs/validation_targets.md` for detailed configuration.
 
 ## Usage
 
+### Web GUI
+
+Launch the interactive web dashboard for real-time exploit generation and validation:
+
+```bash
+# Start the GUI on port 3000
+poetry run uvicorn src.gui.app:app --host 127.0.0.1 --port 3000
+
+# Access at http://localhost:3000
+```
+
+**Features:**
+- Real-time CVE submission
+- Live exploit generation with detailed logs
+- Attack surface visualization
+- Validation results and reports
+- Run history and analytics
+
 ### Command Line
+
+Generate PoCs directly from the terminal:
 
 ```bash
 # Generate PoC for a CVE
