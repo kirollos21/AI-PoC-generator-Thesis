@@ -1,0 +1,468 @@
+\documentclass[12pt, a4paper]{article}
+
+\usepackage[margin=2.5cm]{geometry}
+\usepackage{hyperref}
+\usepackage{booktabs}
+\usepackage{longtable}
+\usepackage{array}
+\usepackage{enumitem}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{caption}
+\usepackage{subcaption}
+\usepackage{amsmath}
+\usepackage{setspace}
+\usepackage{fancyhdr}
+\usepackage{titlesec}
+\usepackage{parskip}
+
+\hypersetup{
+    colorlinks=true,
+    linkcolor=blue,
+    citecolor=blue,
+    urlcolor=blue,
+}
+
+\pagestyle{fancy}
+\fancyhf{}
+\rhead{Engineering Standards \& Constraints}
+\lhead{AI Agentic PoC Generator}
+\cfoot{\thepage}
+
+\title{%
+  \textbf{Engineering Standards, Constraints, and System Architecture}\\[0.4em]
+  \large AI-Driven Autonomous Proof-of-Concept Generation Pipeline
+}
+
+\author{Mohab Bahnassy}
+\date{May 2026}
+
+\begin{document}
+
+\maketitle
+\tableofcontents
+\newpage
+
+% ─────────────────────────────────────────────────────────────────────────────
+\section{Introduction}
+% ─────────────────────────────────────────────────────────────────────────────
+
+This document describes the engineering standards adopted and the constraints imposed during the design and implementation of the \textit{AI Agentic PoC Generator} — an autonomous, multi-agent pipeline that takes a CVE identifier as input and produces a validated, professional Proof-of-Concept (PoC) exploit report without human intervention.
+
+The system spans several engineering domains: security data standards, AI/LLM integration, containerized execution, asynchronous distributed computing, and structured persistence. Each domain carries its own set of established standards and practical constraints that shaped fundamental architectural decisions. This document is intended as a concise reference for the engineering rationale behind the project, complementing the system architecture documentation.
+
+% ─────────────────────────────────────────────────────────────────────────────
+\section{Project Overview}
+% ─────────────────────────────────────────────────────────────────────────────
+
+\subsection{Problem Statement}
+
+Every year, thousands of CVEs are published by MITRE and catalogued in the National Vulnerability Database. However, a CVE identifier alone conveys almost nothing about how dangerous the vulnerability is in practice. Determining actual exploitability requires a security researcher to manually gather intelligence from scattered sources, configure a matching vulnerable environment, write and iterate on exploit code, validate that the exploit genuinely triggers the vulnerability, and document the findings in a professional report. This process typically takes hours to days per vulnerability, and most organisations cannot sustain this pace across their exposure surface.
+
+The gap between disclosure and verified exploitation is therefore not a knowledge gap — the CVE data is public — but an \textit{engineering and reasoning gap}: the labour of translating a vulnerability description into a working, validated PoC.
+
+\subsection{Project Aim}
+
+The AI Agentic PoC Generator is a research system that investigates whether an AI-driven multi-agent pipeline can close this gap autonomously. Given only a CVE identifier, the system:
+
+\begin{enumerate}
+  \item Collects vulnerability intelligence from NVD, GitHub Security Advisories, patch commits, and linked security references.
+  \item Analyzes the vulnerability at the source-code level through patch diff analysis, AST-based taint flow tracing, and LLM-driven synthesis.
+  \item Provisions an isolated, genuinely vulnerable Docker environment matching the CVE's affected software version.
+  \item Generates exploit code through a two-tier agentic reasoning loop that iterates on real execution feedback.
+  \item Validates exploitation in an isolated container using an LLM to reason about whether the evidence demonstrates genuine vulnerability triggering.
+  \item Produces a structured penetration-testing-style report including the exploit artifact, evidence, confidence score, and remediation guidance.
+\end{enumerate}
+
+The system was evaluated against eight real-world CVEs spanning five technology stacks and seven distinct vulnerability classes, achieving confirmed exploitation in all eight cases.
+
+\subsection{Scope and Intended Use}
+
+The system is scoped to \textit{known} CVEs with public disclosures — it does not perform zero-day discovery or fuzzing. Its intended use cases are authorized penetration testing, academic security research, and CVE triage for vulnerability management teams. The system is not designed or authorized for use against systems the operator does not own or have explicit written permission to test.
+
+% ─────────────────────────────────────────────────────────────────────────────
+\section{System Architecture}
+% ─────────────────────────────────────────────────────────────────────────────
+
+\subsection{Architecture Diagram}
+
+\begin{figure}[h]
+  \centering
+  \includegraphics[width=\textwidth]{Pasted image.png}
+  \caption{System architecture of the AI Agentic PoC Generator pipeline.}
+  \label{fig:architecture}
+\end{figure}
+
+\subsection{Architecture Overview}
+
+Figure~\ref{fig:architecture} shows the full pipeline architecture. The system is composed of six specialized agents coordinated by a central Orchestrator over an asynchronous communication backbone. Data flows left-to-right and top-to-bottom through the pipeline stages, with the important exception of the exploit refinement feedback loop, which cycles back from the Validator Agent to the Exploit Generator's outer loop.
+
+\subsection{Communication Backbone}
+
+The top-centre of the diagram shows the two infrastructure components that decouple every agent from every other:
+
+\begin{itemize}
+  \item \textbf{Redis Streams (Async Message Bus)} — Agents communicate exclusively through typed messages published to and consumed from named Redis Streams. No agent holds a direct reference to another. This makes the system modular, fault-tolerant, and observable: every inter-agent message is a durable, replayable record.
+  \item \textbf{Agent Registry} — A live registry of running agents indexed by capability. The Orchestrator resolves agents by capability name at dispatch time rather than by hard-coded address, allowing agents to be added, replaced, or scaled without changing orchestration logic.
+  \item \textbf{PostgreSQL} — A shared relational database (with the \texttt{pgvector} extension) persists every CVE record, exploit attempt, validation result, and final report. This supports audit trails and cross-run analysis.
+\end{itemize}
+
+The Orchestrator itself (shown at the top) is a state machine that sequences phases — \texttt{scraping} $\to$ \texttt{analyzing} $\to$ \texttt{provisioning} $\to$ \texttt{generating} $\to$ \texttt{validating} $\to$ \texttt{reporting} $\to$ \texttt{completed} — enforcing per-phase timeouts, handling failure transitions, and driving the outer refinement loop on validation failure.
+
+\subsection{Stage 1: Scraper Agent}
+
+The Scraper Agent (top-left, pink) is the pipeline's intelligence gatherer. It fetches three categories of data concurrently:
+
+\begin{itemize}
+  \item \textbf{NVD Metadata} — CVSS score, CWE identifier, affected CPEs, and the canonical vulnerability description from the National Vulnerability Database JSON 2.0 API.
+  \item \textbf{Patch Diffs} — GitHub commit diffs from the fix commit, together with the source code of the vulnerable parent commit. Binary files, test fixtures, and lock files are filtered out; per-diff size is capped at 20 KB.
+  \item \textbf{Security References} — Up to five reference URLs linked from the NVD record, with content extraction targeting attack steps, endpoint paths, and payload examples from advisories and PoC write-ups.
+\end{itemize}
+
+\subsection{Stage 2: Analyzer Agent}
+
+The Analyzer Agent (centre-left, blue) transforms raw scraped data into a structured \textit{AnalysisResult} that every downstream agent consumes. Four sub-analyzers run concurrently:
+
+\begin{itemize}
+  \item \textbf{CVE Entity Extraction} — Extracts vulnerability type, affected component, attack vector, and CWE from the description and NVD record.
+  \item \textbf{Patch Diff Analysis} — Identifies what lines were changed in the fix, infers the exploit primitive, and extracts the vulnerable version's source code for taint analysis.
+  \item \textbf{Taint Flow Analysis} — Parses affected source files into Abstract Syntax Trees and traces data from user-controlled sources (HTTP parameters, headers, cookies) through assignments and call chains to dangerous sinks (\texttt{eval()}, SQL execution, file writes), confirming whether an uninterrupted, unsanitized path exists.
+  \item \textbf{Vulnerability Localization} — Ranks all functions in the affected files by likelihood of being on the exploitable code path, using LLM scoring with confidence values and justifications. Top-ranked functions focus the exploit agent's reconnaissance.
+\end{itemize}
+
+All four outputs feed a single \textbf{LLM Synthesis} call that produces the unified \textit{AnalysisResult}: vulnerability class, exact attack path, entry-point endpoint and parameter, expected payload structure, and whether multi-step exploitation is required.
+
+\subsection{Stage 3: Environment Builder}
+
+The Environment Builder (top-right, green) automatically provisions a running, exploitable Docker environment for the CVE. It operates as a closed-loop repair engine:
+
+\begin{enumerate}
+  \item \textbf{Intel Gathering} — Queries NVD and GitHub to determine the exact vulnerable version, available Docker images, and framework constraints before selecting a strategy.
+  \item \textbf{Strategy Escalation} — Attempts provisioning strategies in priority order: Vulhub (pre-built curated images) $\to$ Registry Image (pinned Docker Hub image) $\to$ LLM Synth (compose file generated from scratch by the LLM using the AnalysisResult and patch diff context). Each strategy produces a \texttt{docker-compose.yml} that is deployed immediately.
+  \item \textbf{Probe} — A lightweight Python container on the same Docker network validates the environment: TCP reachability, version string match (against a non-trivial regex to prevent false-ready acceptance), and a baseline response from the CVE-relevant endpoint.
+  \item \textbf{Diagnose and Retry} — If the probe fails, a failure diagnoser inspects container logs and produces a structured failure reason. The provisioner applies LLM-suggested fixes and retries the current strategy (up to two repair rounds) before escalating to the next strategy.
+\end{enumerate}
+
+Only when the probe confirms the environment is genuinely vulnerable is an \textit{Environment Handle} emitted to the Exploit Generator. This gate prevents the agent from wasting its budget against a broken or unvulnerable target.
+
+\subsection{Stage 4: Exploit Generator — Two-Tier Agentic Loop}
+
+The Exploit Generator (bottom-left, purple) is the core of the system and implements a two-tier architecture:
+
+\textbf{Inner Loop (Agentic — single invocation):} A multi-turn LLM agent is placed inside a Docker container with direct access to the live target over the workflow network. It is given the full AnalysisResult, the target URL, and a dynamic turn budget. The agent acts as a human pentester with a terminal: it sends real HTTP requests, reads server responses, executes shell commands, and writes files. It iterates within a single session — generating a payload, observing the result, and refining its approach based on actual server behavior. Mandatory pre-exploitation reconnaissance (reading target logs, fetching the NVD advisory) is enforced before any attack attempt.
+
+\textbf{Outer Loop (Orchestrator-driven):} When an inner session fails, three components analyze the failure before the next session begins:
+
+\begin{itemize}
+  \item \textbf{Failure Analyzer} — Classifies the failure type: \texttt{connection\_error}, \texttt{authentication\_required}, \texttt{logic\_error}, \texttt{partial\_success}, \texttt{infrastructure\_issue}, etc.
+  \item \textbf{Technique Tracker} — Records which payloads, endpoints, bypass strategies, and encoding schemes were already attempted, forming a blacklist for the next session.
+  \item \textbf{Feedback Prompt Builder} — Synthesizes a structured briefing (the ``agentic seed'') for the next inner session: what reconnaissance was performed, what evidence was found, what is exhausted, and what direction to pursue next.
+\end{itemize}
+
+The next inner session starts with this briefing rather than from zero. The outer loop runs for a maximum of three to five iterations before the pipeline declares the CVE not exploitable through available techniques.
+
+\subsection{Stage 5: Validator Agent}
+
+The Validator Agent (bottom-centre, green) answers whether the exploit actually worked. The exploit code runs in a fresh, isolated container on the workflow network with external network access disabled. The validator collects stdout, stderr, exit code, and full HTTP request/response records, then passes everything to an \textbf{LLM Verify} step with full CVE context. The LLM reasons about whether the evidence demonstrates genuine exploitation — not just a non-crashing run — and assigns one of four honest outcomes: \texttt{EXPLOITED}, \texttt{PARTIALLY\_EXPLOITED}, \texttt{INCONCLUSIVE}, or \texttt{NOT\_EXPLOITED}. On failure, the LLM's reasoning and suggested next direction feed back to the outer loop as a \textit{failure feedback} signal (shown by the dashed arrow returning to the Exploit Generator).
+
+\subsection{Stage 6: Reporter Agent}
+
+The Reporter Agent (bottom-right, orange) aggregates all pipeline outputs — CVE metadata, AnalysisResult, environment provisioning record, exploit code, validation evidence, and LLM reasoning — into a professional penetration-testing report in Markdown format, with a JSON metadata record written to the database for queryable audit history.
+
+% ─────────────────────────────────────────────────────────────────────────────
+\section{Applicable Engineering Standards}
+% ─────────────────────────────────────────────────────────────────────────────
+
+\subsection{Vulnerability Data Standards}
+
+\subsubsection{CVE — Common Vulnerabilities and Exposures (MITRE / NIST)}
+
+The system's primary input is a CVE identifier, which follows the format standardised by MITRE Corporation and maintained in the National Vulnerability Database (NVD): \texttt{CVE-YYYY-NNNNN}. Every pipeline run begins by fetching the canonical NVD JSON 2.0 record for the CVE, which includes CVSS scores, CWE classification, CPE applicability statements, description text, and reference URLs. The NVD JSON schema version 2.0 is used throughout; fields are parsed into typed Pydantic models to enforce schema compliance at ingestion time.
+
+\subsubsection{CVSS — Common Vulnerability Scoring System v3.1 (FIRST)}
+
+Severity scoring follows CVSS v3.1 as published by the Forum of Incident Response and Security Teams (FIRST). The base score is extracted from the NVD record and surfaced directly in the generated report under the Vulnerability Profile section, alongside the qualitative severity label (Critical, High, Medium, Low). No custom rescoring is performed; the system treats the NVD-provided score as authoritative.
+
+\subsubsection{CWE — Common Weakness Enumeration (MITRE)}
+
+The analyzer agent infers or confirms the CWE identifier for each CVE. CWE provides a structured taxonomy of software weaknesses — for example, CWE-89 (SQL Injection), CWE-22 (Path Traversal), or CWE-502 (Deserialization of Untrusted Data). The inferred CWE drives the selection of exploit generator type: the exploit orchestrator maps CWE classes to specialized generator agents (e.g., CWE-89 $\to$ \texttt{LLMSQLiAgent}, CWE-78 $\to$ \texttt{LLMCmdIAgent}).
+
+\subsubsection{NVD API v2.0 Rate Limits}
+
+The NVD REST API enforces rate limits of 5 requests per second without an API key, rising to 50 requests per second with a registered API key. The scraper agent respects these limits through configurable per-second throttling (\texttt{SCRAPER\_NVD\_REQUESTS\_PER\_SECOND}, default: 5). An API key is strongly recommended for production use to avoid 429 errors during bulk processing.
+
+\subsection{Container and Isolation Standards}
+
+\subsubsection{OCI — Open Container Initiative}
+
+All exploit generation and validation environments are defined and run as OCI-compliant Docker containers. The Docker Engine API (accessed via the Unix socket \texttt{/var/run/docker.sock}) is the only interface used for container lifecycle management. Environment specifications are expressed as \texttt{docker-compose.yml} files conforming to Docker Compose schema version 3. This ensures portability across any OCI-compatible runtime.
+
+\subsubsection{Docker Network Isolation}
+
+Exploit execution containers run on a dedicated, per-workflow Docker bridge network (\texttt{poc-workflow-\{id\}}) created and destroyed for each pipeline run. During exploit validation, the container's external network access is set to \texttt{none}, restricting communication to the intra-workflow network only. This prevents exfiltration, reverse shells to external hosts, and interference between concurrent runs.
+
+\subsubsection{Resource Governance (cgroup constraints)}
+
+All exploit containers are subject to hard resource limits enforced by the Docker daemon via Linux cgroups:
+
+\begin{table}[h]
+\centering
+\begin{tabular}{lll}
+\toprule
+\textbf{Resource} & \textbf{Limit} & \textbf{Configuration Key} \\
+\midrule
+Memory & 512 MiB & \texttt{DOCKER\_MEMORY\_LIMIT} \\
+CPU quota & 1.0 core & \texttt{DOCKER\_CPU\_LIMIT} \\
+Disk (tmpfs) & 1 GiB & \texttt{DOCKER\_DISK\_LIMIT} \\
+Execution timeout & 300 s & \texttt{DOCKER\_TIMEOUT} \\
+Image pull timeout & 300 s & \texttt{ENV\_IMAGE\_PULL\_TIMEOUT} \\
+Image build timeout & 600 s & \texttt{ENV\_IMAGE\_BUILD\_TIMEOUT} \\
+\bottomrule
+\end{tabular}
+\caption{Container resource limits applied to all exploit and environment containers.}
+\end{table}
+
+\subsection{Data Persistence Standards}
+
+\subsubsection{PostgreSQL with pgvector}
+
+Persistent state — CVE records, exploit attempts, validation results, and reports — is stored in a PostgreSQL 15 database with the \texttt{pgvector} extension. The \texttt{pgvector} extension (version $\geq$ 0.5.0) adds a native \texttt{vector} column type for high-dimensional embeddings, enabling cosine similarity search over vulnerability descriptions and exploit patterns. Schema migrations are managed by Alembic, ensuring reproducible database state across environments.
+
+\subsubsection{Redis Streams (Agent Message Bus)}
+
+Inter-agent communication follows an asynchronous publish-subscribe pattern over Redis Streams (Redis $\geq$ 7.0). Each agent registers on named streams; the orchestrator publishes typed message envelopes; agents consume and acknowledge messages without direct coupling to one another. Redis Streams provide at-least-once delivery with consumer group acknowledgment, making the message bus durable across transient agent failures. Redis is also used for workflow state persistence with a 24-hour TTL (\texttt{STATE\_TTL = 86400s}).
+
+\subsection{API and Data Interchange Standards}
+
+\subsubsection{REST / HTTP}
+
+The web GUI and the pipeline API server conform to standard REST conventions over HTTP/1.1. Request and response bodies are JSON. The GUI server (FastAPI on port 3000) exposes endpoints following the pattern \texttt{/api/v1/\{resource\}}. WebSocket connections (RFC 6455) are used for real-time log streaming from the pipeline to the browser, using the standard \texttt{ws://} scheme.
+
+\subsubsection{GitHub REST API v3}
+
+Patch diffs and repository content are fetched from the GitHub REST API v3 (\texttt{api.github.com}). The scraper authenticates with a personal access token (Bearer scheme) and respects the rate limit of 5,000 requests per hour for authenticated clients. Binary files, lock files, and generated test fixtures are filtered out of patch diffs before processing; per-diff size is capped at 20 KB to remain within LLM context limits.
+
+\subsubsection{Pydantic v2 — Schema Validation}
+
+All configuration, inter-agent message payloads, API request/response bodies, and LLM output structures are validated using Pydantic v2 models. This enforces type safety at every boundary: if the NVD API returns unexpected data, if an LLM returns malformed JSON, or if a configuration value is outside its valid range, Pydantic raises a \texttt{ValidationError} before the bad data propagates through the system.
+
+\subsection{Observability and Logging Standards}
+
+\subsubsection{Structured Logging (structlog)}
+
+All log output is produced in structured JSON format using the \texttt{structlog} library. Every log entry carries a timestamp, logger name, log level, and an arbitrary set of key-value context fields (e.g., \texttt{cve\_id}, \texttt{workflow\_id}, \texttt{agent}, \texttt{strategy}). This makes log data directly queryable in log aggregation systems and prevents the loss of machine-readable context that occurs with interpolated string logs.
+
+\subsubsection{Pipeline Trace Files}
+
+In addition to the live log stream, every pipeline run writes a structured markdown trace file to \texttt{pipeline\_traces/\{CVE\}\_\{timestamp\}\_\{run\_id\}.md}. The trace captures every significant event in order: environment provisioning decisions and probe results, each agentic session's tool calls and server responses, LLM validator reasoning and confidence score, and failure analysis between refinement rounds. These traces serve as the primary artifact for evaluating and debugging the pipeline.
+
+% ─────────────────────────────────────────────────────────────────────────────
+\section{Engineering Constraints}
+% ─────────────────────────────────────────────────────────────────────────────
+
+\subsection{LLM Context and Token Constraints}
+
+Large Language Models impose hard constraints on input size that shape every stage of the pipeline.
+
+\subsubsection{Token Budget per Call}
+
+All LLM calls are capped at 4,096 output tokens (\texttt{LLM\_ANTHROPIC\_MAX\_TOKENS}, \texttt{LLM\_OPENAI\_MAX\_TOKENS}). Context windows vary by model: Claude Sonnet 4.6 supports 200K tokens; GPT-4 Turbo supports 128K tokens. The practical constraint is that a single prompt must fit the entire relevant context — CVE description, patch diff, taint analysis, reference content, and prior session history — within the model's context window without truncation.
+
+To operate within this budget:
+\begin{itemize}
+  \item Patch diffs are capped at 20 KB per file and 50 KB total before being passed to the analyzer.
+  \item CVE description text is capped at 2,000 characters (\texttt{ANALYSIS\_MAX\_DESCRIPTION\_LENGTH}).
+  \item Reference URL content is truncated to the most exploit-relevant paragraphs.
+  \item Agentic session conversation histories are summarized (not fully replayed) when seeding the next outer-loop session.
+\end{itemize}
+
+\subsubsection{LLM Call Budget per CVE}
+
+The provisioning subsystem enforces a hard cap of 35 LLM calls per CVE provisioning session (\texttt{ENV\_MAX\_LLM\_CALLS}). This prevents runaway token expenditure when the environment builder enters a repair loop that cannot converge. Once the cap is reached, the provisioner declares the environment unreachable and the orchestrator bypasses the refinement loop, reporting the infrastructure failure directly.
+
+\subsubsection{Temperature Settings}
+
+Temperature is set to 0.1 for all code-generating and validating calls to maximize determinism and reproducibility. Slightly higher temperatures (0.3--0.5) are used during environment synthesis (\texttt{llm\_synth} strategy) where creative variation in compose file generation is beneficial when early attempts fail.
+
+\subsection{Timing and Throughput Constraints}
+
+\subsubsection{Per-Phase Timeouts}
+
+The pipeline enforces independent timeouts at every phase to prevent a single stalled agent from blocking the entire workflow:
+
+\begin{table}[h]
+\centering
+\begin{tabular}{lll}
+\toprule
+\textbf{Phase} & \textbf{Timeout} & \textbf{Configuration Key} \\
+\midrule
+Scraping & 120 s & \texttt{SCRAPER\_HTTP\_TIMEOUT} \\
+Analysis & 300 s & \texttt{ANALYSIS\_TIMEOUT} \\
+Environment provisioning (total) & 1800 s & \texttt{ENV\_PROVISIONING\_TIMEOUT} \\
+Environment boot (per attempt) & 300 s & \texttt{ENV\_CONTAINER\_BOOT\_TIMEOUT} \\
+Environment readiness probe & 120 s & \texttt{ENV\_PROBE\_TIMEOUT} \\
+Agentic exploit session & 900 s & \texttt{AGENT\_AGENTIC\_TOTAL\_TIMEOUT} \\
+Exploit validation (Docker) & 300 s & \texttt{DOCKER\_TIMEOUT} \\
+Agent-level timeout & 600 s & \texttt{AGENT\_TIMEOUT} \\
+Full pipeline & 600 s (CLI default) & \texttt{--timeout} flag \\
+\bottomrule
+\end{tabular}
+\caption{Per-phase and component timeouts across the pipeline.}
+\end{table}
+
+\subsubsection{Provisioning Attempt Cap}
+
+The environment provisioner is limited to 8 total attempts across all strategies (\texttt{ENV\_MAX\_ATTEMPTS}): this allows approximately one primary attempt per strategy plus two repair iterations on the most promising strategy. An additional 3 slots are reserved for \texttt{setup\_flow} continuation rounds, which handle application-layer initialization separately from container launch.
+
+\subsubsection{Outer Refinement Loop Iterations}
+
+The outer exploit refinement loop is capped at a configurable maximum of 3--5 iterations (\texttt{AGENT\_MAX\_REFINEMENT\_ITERATIONS}, \texttt{max\_feedback\_iterations: 5} in \texttt{autonomous\_config.yaml}). Each iteration involves a full inner agentic session, failure analysis, technique tracking, and prompt synthesis before the next session begins. This cap prevents indefinite spending on CVEs where the vulnerability is not exploitable through the available techniques.
+
+\subsection{Security Constraints}
+
+\subsubsection{Exploit Containment}
+
+The most fundamental security constraint is that \textit{no exploit code may affect systems outside the per-workflow Docker network}. This is enforced at the network layer (external network mode: \texttt{none} during validation), not in application logic. The constraint is non-negotiable: any loosening would allow the pipeline to be used as a platform for unauthorized attacks.
+
+\subsubsection{API Key Isolation}
+
+LLM API keys and database credentials are loaded exclusively from environment variables (via \texttt{.env} file, never hard-coded). The \texttt{.env} file is listed in \texttt{.gitignore}; the repository contains only \texttt{.env.example} with placeholder values. This constraint is enforced by repository policy: any commit detected to contain a live API key must be revoked immediately.
+
+\subsubsection{Probe False-Ready Gate}
+
+A significant security constraint on the \textit{quality} of evaluation results is the \textit{false-ready gate} in the environment probe. An environment is not considered ready unless its version check response matches a non-trivial version pattern — i.e., a regex that cannot be satisfied by a generic HTTP 200 response or a default server page. Trivial patterns such as \texttt{.*} or \texttt{200} are rejected. This constraint prevents the exploit agent from operating against a correctly running but \textit{unvulnerable} target, which would produce meaningless or misleading results.
+
+\subsubsection{Responsible Use Constraint}
+
+The system is constrained by design to the following authorized use cases: penetration testing with written permission, academic security research, and CTF competition environments. The pipeline makes no attempt to exfiltrate data, install persistence, or communicate with command-and-control infrastructure. These are not just policy constraints; they are reflected in the network isolation configuration and in the absence of any such functionality in the codebase.
+
+\subsection{Concurrency and Async Constraints}
+
+\subsubsection{Asyncio-First Architecture}
+
+The entire pipeline is implemented using Python's \texttt{asyncio} event loop. All I/O operations — HTTP requests to NVD and GitHub, Docker API calls, Redis Streams reads/writes, database queries, and LLM API calls — are non-blocking coroutines. This is a hard constraint imposed by the need to run multiple concurrent operations per phase: the analyzer's six sub-analyzers run concurrently via \texttt{asyncio.gather()}, and multiple CVE runs can be processed in parallel without thread-per-task overhead.
+
+The constraint this imposes on the codebase is that no blocking calls (e.g., synchronous file I/O, \texttt{requests} library, \texttt{time.sleep()}) may appear in agent code paths without being wrapped in \texttt{asyncio.to\_thread()}.
+
+\subsubsection{Max Concurrent Operations}
+
+Parallel processing is capped at 5 concurrent operations (\texttt{performance.max\_concurrent\_operations}) to prevent resource exhaustion on the host when multiple CVEs are processed simultaneously.
+
+\subsection{External Data Availability Constraints}
+
+\subsubsection{Source Code Availability}
+
+Taint analysis and patch diff analysis require access to the source code of the vulnerable version. This is only possible when the CVE references a GitHub repository with a reachable fix commit. When source code is unavailable (binary-only software, private repositories, or CVEs without fix commits), the analyzer falls back to description-only entity extraction, which provides significantly less precision for exploit generation.
+
+\subsubsection{Vulhub Coverage}
+
+The primary environment provisioning strategy (Vulhub) only covers CVEs that have been manually containerized by the Vulhub project. As of the time of writing, Vulhub covers approximately 200 CVEs across common web application frameworks. CVEs outside this set require the pipeline to fall through to registry image search, source build, or LLM synthesis — each of which carries higher failure probability and longer provisioning time.
+
+\subsubsection{LLM Knowledge Cutoff}
+
+Claude Sonnet 4.6 has a knowledge cutoff of early 2025. CVEs published after this date will not benefit from any in-weights knowledge the LLM may have about them. For such CVEs, the pipeline relies entirely on runtime-fetched context (NVD record, patch diff, reference URLs) rather than recalled training knowledge. This is the intended and designed behavior; the system treats the LLM as a reasoning engine over provided context, not as a knowledge base.
+
+% ─────────────────────────────────────────────────────────────────────────────
+\section{Design Decisions Driven by Constraints}
+% ─────────────────────────────────────────────────────────────────────────────
+
+This section documents specific architectural choices that were made \textit{because of} the constraints above, not merely despite them.
+
+\subsection{Two-Tier Agentic Loop}
+
+The separation of the exploit generator into an \textit{inner loop} (single multi-turn LLM conversation with tool use) and an \textit{outer loop} (cross-session refinement with failure analysis) directly addresses two constraints:
+
+\begin{enumerate}
+  \item \textbf{Context window constraint}: A single unlimited conversation accumulates tool call history, error output, and response payloads that quickly exhaust the model's context window. By resetting the conversation at the end of each inner session and synthesizing a compact briefing for the next session, the outer loop keeps each inner session's context budget bounded.
+  \item \textbf{Technique repetition constraint}: Without a \texttt{TechniqueTracker}, a new session has no way to know what has already been tried. The outer loop's technique blacklist directly prevents the model from repeating exhausted approaches — which it reliably does in naive re-prompting.
+\end{enumerate}
+
+\subsection{Strategy Cascade for Environment Provisioning}
+
+Rather than relying on a single provisioning approach, the environment builder tries strategies in a fixed priority order (Vulhub $\to$ Registry Image $\to$ Source Build $\to$ LLM Synthesis). This design is a direct response to the \textit{Vulhub coverage constraint}: since no single strategy covers all CVEs, a cascade with graceful escalation is the only viable design. The budget constraints (attempt cap: 8, LLM call cap: 35) impose that the cascade must terminate and report failure rather than spinning indefinitely.
+
+\subsection{LLM Validator with Rule-Based Fallback}
+
+The validator uses an LLM to assess exploitation success because static keyword matching is insufficient for distinguishing genuine exploitation from output that merely contains relevant strings. However, the \textit{LLM availability constraint} — the LLM API can be unavailable due to outages, rate limits, or misconfigured keys — means the validator must remain functional without the LLM. The rule-based fallback (keyword matching on known success indicators such as \texttt{uid=0}, \texttt{root:x:0:0}) satisfies this constraint at the cost of lower accuracy.
+
+\subsection{Patch Diff Size Cap}
+
+The 20 KB per-file patch diff cap is a direct response to the token budget constraint. Diffs from large refactoring commits can reach several megabytes; passing the full diff to the LLM would consume the entire context budget before any other analysis context is included. The cap ensures that the most relevant changed lines (security-adjacent changes near the vulnerable function) fit within a shared context alongside CVE metadata, taint analysis, and reference content.
+
+\subsection{Structured Logging over Print Statements}
+
+The choice of \texttt{structlog} over standard \texttt{logging} or \texttt{print()} is driven by the observability constraint: the GUI streams live log events to the browser via WebSocket, and the pipeline trace files capture structured events for post-run analysis. Both consumers require machine-readable log records with named fields. Unstructured text output cannot satisfy this constraint.
+
+% ─────────────────────────────────────────────────────────────────────────────
+\section{Summary Table}
+% ─────────────────────────────────────────────────────────────────────────────
+
+\begin{longtable}{p{4cm} p{4.5cm} p{5.5cm}}
+\toprule
+\textbf{Standard / Constraint} & \textbf{Source / Authority} & \textbf{How Applied in the System} \\
+\midrule
+\endhead
+
+CVE identifier format & MITRE Corporation & Primary pipeline input; parsed and validated at ingestion \\
+\addlinespace
+NVD JSON 2.0 schema & NIST / NVD & Scraper fetches and deserializes NVD records into typed Pydantic models \\
+\addlinespace
+CVSS v3.1 scoring & FIRST & Severity score surfaced verbatim in all generated reports \\
+\addlinespace
+CWE taxonomy & MITRE & Analyzer infers CWE; orchestrator maps CWE to exploit generator type \\
+\addlinespace
+OCI container standard & Open Container Initiative & All environments and exploit runners are Docker/OCI containers \\
+\addlinespace
+Docker Compose v3 schema & Docker Inc. & All environment specs expressed as Compose files \\
+\addlinespace
+Docker network isolation & Docker Inc. & Per-workflow bridge network; validation containers set to \texttt{none} external \\
+\addlinespace
+cgroup resource limits & Linux kernel & CPU (1.0 core), memory (512 MiB), disk (1 GiB) enforced per container \\
+\addlinespace
+PostgreSQL + pgvector & PostgreSQL Global Development Group & Persistent storage for all pipeline results and vector embeddings \\
+\addlinespace
+Redis Streams & Redis Ltd. & Async inter-agent message bus with consumer group acknowledgment \\
+\addlinespace
+REST / HTTP/1.1 & IETF RFC 7230 & GUI API and pipeline API endpoints \\
+\addlinespace
+WebSocket & IETF RFC 6455 & Real-time log streaming from pipeline to browser GUI \\
+\addlinespace
+GitHub REST API v3 & GitHub Inc. & Patch diff and source code fetching \\
+\addlinespace
+NVD API rate limit & NIST & 5 req/s (unauthenticated); enforced by scraper throttle \\
+\addlinespace
+GitHub API rate limit & GitHub Inc. & 5000 req/hour (authenticated); enforced by scraper throttle \\
+\addlinespace
+Pydantic v2 & Pydantic & Schema validation at all system boundaries \\
+\addlinespace
+structlog & Structlog maintainers & Structured JSON logging throughout; consumed by GUI and trace files \\
+\addlinespace
+LLM token budget & Anthropic / OpenAI & 4096 output tokens max; patch diff capped at 20 KB; description at 2000 chars \\
+\addlinespace
+LLM call cap & Internal design constraint & 35 LLM calls max per provisioning session \\
+\addlinespace
+Refinement loop cap & Internal design constraint & 3--5 outer iterations max per CVE \\
+\addlinespace
+Provisioning attempt cap & Internal design constraint & 8 attempts across all strategies \\
+\addlinespace
+Asyncio-first & Python asyncio & All I/O is non-blocking; no synchronous calls in agent code paths \\
+\addlinespace
+LLM knowledge cutoff & Anthropic (Claude Sonnet 4.6) & August 2025; pipeline fetches all runtime context independently \\
+\addlinespace
+API key isolation & Security policy & Keys in \texttt{.env} (gitignored); never hard-coded \\
+\addlinespace
+Probe false-ready gate & Internal quality constraint & Non-trivial version pattern required; trivial patterns rejected \\
+\bottomrule
+\caption{Summary of engineering standards and constraints and their application.}
+\end{longtable}
+
+% ─────────────────────────────────────────────────────────────────────────────
+\section{Conclusion}
+% ─────────────────────────────────────────────────────────────────────────────
+
+The AI Agentic PoC Generator operates at the intersection of security research tooling, distributed systems, and applied AI. Its engineering standards reflect the need to interoperate with established security data formats (CVE, CVSS, CWE, NVD) while its constraints — particularly those around LLM token budgets, container isolation, and external data availability — directly shaped its most distinctive architectural decisions: the two-tier agentic loop, the strategy cascade for environment provisioning, and the LLM validator with rule-based fallback.
+
+Understanding these constraints is essential for evaluating the system's results honestly. The 8/8 CVE success rate reported in evaluation was achieved within the budgets and timeouts described here. Performance on harder CVEs — those without Vulhub support, without public source code, or requiring multi-stage exploitation chains — will be bounded by the same constraints, and future work should focus on relaxing the most impactful ones: improving LLM synthesis prompts for environment generation and adding a web-browsing capability to the exploit agent for runtime knowledge acquisition.
+
+\end{document}
