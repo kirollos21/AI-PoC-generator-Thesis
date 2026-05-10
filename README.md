@@ -1,177 +1,342 @@
 # AI Agentic PoC Generator
 
-[![Status](https://img.shields.io/badge/Status-Production%20Ready-brightgreen)](https://github.com)
-[![Version](https://img.shields.io/badge/Version-1.0.0-blue)](https://github.com)
 [![Python](https://img.shields.io/badge/Python-3.11%2B-blue)](https://www.python.org)
 [![License](https://img.shields.io/badge/License-MIT-green)](LICENSE)
-[![Coverage](https://img.shields.io/badge/Coverage-85%25%2B-brightgreen)](https://github.com)
+[![LLM](https://img.shields.io/badge/LLM-Anthropic%20%7C%20OpenAI-orange)](https://www.anthropic.com)
+[![Docker](https://img.shields.io/badge/Validation-Docker%20Isolated-blue)](https://www.docker.com)
 
-An **enterprise-grade**, AI-powered multi-agent system that automatically generates, validates, and reports Proof-of-Concept exploits for security vulnerabilities.
+Security researchers spend significant time manually reproducing CVEs: finding or building a vulnerable environment, reverse-engineering the attack surface from sparse advisories, writing exploit code, and iterating when it fails. This project automates that end-to-end workflow using a multi-agent AI system. Given a CVE identifier, the pipeline collects vulnerability intelligence from NVD and GitHub, provisions a matching vulnerable Docker environment, generates and iteratively refines exploit code through a two-tier agentic reasoning loop, validates execution in isolation, and produces a structured report — all without manual intervention. The system is designed as a research tool for studying how LLMs reason about vulnerability exploitation and where they fall short.
 
-> **WARNING:** This tool is designed for authorized security research, penetration testing, and educational purposes only. Unauthorized use may be illegal.
+> **WARNING:** This tool is designed exclusively for authorized security research, penetration testing, and academic purposes. Unauthorized use against systems you do not own or have explicit permission to test is illegal.
+
+---
+
+## Table of Contents
+
+- [Overview](#overview)
+- [Architecture](#architecture)
+- [Agent Subsystems](#agent-subsystems)
+- [Environment Provisioning](#environment-provisioning)
+- [Exploit Generation](#exploit-generation)
+- [Validation](#validation)
+- [Project Structure](#project-structure)
+- [Prerequisites](#prerequisites)
+- [Installation](#installation)
+- [Configuration](#configuration)
+- [Usage](#usage)
+- [Pipeline Traces](#pipeline-traces)
+- [Technologies](#technologies)
+- [Security & Responsible Use](#security--responsible-use)
 
 ---
 
 ## Overview
 
-The AI Agentic PoC Generator is a sophisticated security research platform that:
+The system implements a fully autonomous CVE-to-report pipeline:
 
-- **Collects** CVE data from NVD, GitHub Security Advisories, and reference sources
-- **Analyzes** vulnerabilities using state-of-the-art LLMs (GPT-4, Claude-3)
-- **Generates** proof-of-concept exploits using templates, patterns, and AI
-- **Validates** exploits in isolated Docker environments
-- **Reports** findings in professional PDF and HTML formats
-- **Learns** from successes to improve over time
-- **Monitors** system health and performance in real-time
-- **Notifies** stakeholders via email, Slack, and Microsoft Teams
-- **Scales** horizontally with Kubernetes support
-
----
-
-## Key Features
-
-### Core Capabilities
-- **Multi-Agent Architecture** - 5 specialized agents working together
-- **Intelligent Analysis** - LLM-powered vulnerability understanding with VFFinder integration
-  - **VFFinder** (ASE'24) - Advanced entity extraction for precise function-level vulnerability identification
-  - Structured CVE entity extraction (Attack Vector, Root Cause, Impact)
-  - Code-level function matching with confidence scoring
-- **Pattern Learning** - Builds reusable exploit patterns from successes
-- **Environment Caching** - 50-100x speedup with cached Docker environments
-- **Parallel Execution** - Process multiple CVEs concurrently (5x throughput)
-- **Multiple Exploit Types** - SQLi, XSS, RCE, SSRF, Path Traversal, Command Injection, Auth Bypass, Deserialization (11 total, 7 LLM-powered)
-
-### Enterprise Features
-- **REST API** - 50+ endpoints with OpenAPI documentation
-- **Web Dashboard** - Real-time monitoring interface
-- **Authentication** - API key-based security
-- **Rate Limiting** - Tiered access control (100-10,000 req/hour)
-- **Prometheus Metrics** - 40+ metrics exposed
-- **Distributed Tracing** - OpenTelemetry + Jaeger
-- **Grafana Dashboards** - Visual system monitoring
-- **Multi-Channel Notifications** - Email, Slack, Microsoft Teams
-- **Professional Reports** - PDF and interactive HTML
-- **CI/CD Pipeline** - Automated testing and deployment
-- **Kubernetes Ready** - Production orchestration configs
-
-### Production Quality
-- **85%+ Test Coverage** - Comprehensive test suite (245+ tests)
-- **Type Safety** - Full mypy type checking
-- **Security Scanning** - Bandit, Safety integration
-- **Container Isolation** - Secure Docker-based validation
-- **Audit Logging** - Complete activity trail
-
----
-
-## Project Statistics
-
-| Metric | Value |
-|--------|-------|
-| Python Files | 109 |
-| Production Code | ~34,203 LOC |
-| Test Code | ~4,399 LOC |
-| Test Methods | 245+ |
-| API Endpoints | 50+ |
-| Prometheus Metrics | 40+ |
-| Specialized Agents | 5 |
-| Exploit Types | 11 (7 LLM-powered) |
-| Environment Templates | 5 |
-| Notification Channels | 4 |
+1. **Scrape** — Fetch CVE details from NVD, GitHub Security Advisories, and linked references
+2. **Analyze** — Extract vulnerability class, attack vector, affected components, and source-code–level taint flows
+3. **Provision** — Stand up an isolated, vulnerable Docker environment matching the CVE's target software
+4. **Generate** — Produce exploit code via a two-tier agentic loop (inner multi-turn reasoning + outer refinement)
+5. **Validate** — Execute the exploit inside the container and use an LLM to assess success
+6. **Report** — Emit a structured markdown report with evidence, confidence score, and suggested next steps
 
 ---
 
 ## Architecture
 
 ```
-User Interfaces (CLI, REST API, Web Dashboard)
-                    |
-            Orchestration Layer
-        (Hub-and-Spoke Coordinator)
-                    |
-    +-----------+-----------+-----------+-----------+
-    |           |           |           |           |
- Scraper    Analyzer    Generator   Validator   Reporting
-  Agent       Agent       Agent       Agent       Agent
-    |           |           |           |           |
-    +-----+-----+-----+-----+-----+-----+-----+-----+
-          |                 |                 |
-    Redis Streams    Docker Manager    Learning System
-          |                 |                 |
-    +-----+-----------------+-----------------+-----+
-          |                                   |
-    PostgreSQL + pgvector              Redis Cache
-          |                                   |
-    +-----+-----------------------------------+-----+
-                          |
-              Observability (Prometheus, Grafana, Jaeger)
-```
+┌─────────────────────────────────────────────────────────┐
+│                  User Interfaces                         │
+│         CLI (autonomous_pipeline.py)  │  Web GUI (:3000) │
+└───────────────────────┬─────────────────────────────────┘
+                        │
+              ┌─────────▼──────────┐
+              │    Orchestrator     │  workflow.py — state machine
+              │  (Hub-and-Spoke)   │  driving agent transitions
+              └──┬──┬──┬──┬──┬────┘
+                 │  │  │  │  │
+      ┌──────────┘  │  │  │  └──────────────┐
+      │             │  │  │                 │
+  ┌───▼───┐  ┌──────▼┐ │ ┌▼────────┐  ┌───▼──────┐
+  │Scraper│  │Analyz-│ │ │Environ- │  │Reporting │
+  │ Agent │  │er Agent│ │ │ment     │  │  Agent   │
+  └───────┘  └───────┘ │ │ Agent   │  └──────────┘
+                        │ └─────────┘
+                   ┌────▼──────────────┐
+                   │  Generator Agent  │
+                   │ ┌───────────────┐ │
+                   │ │ Agentic Loop  │ │  two-tier: inner + outer
+                   │ │  (inner)      │ │
+                   │ └───────────────┘ │
+                   └────────┬──────────┘
+                            │
+                   ┌────────▼──────────┐
+                   │ Validator Agent   │
+                   │ (LLM + Docker)    │
+                   └───────────────────┘
 
-For complete documentation, see [PROJECT_DOCUMENTATION.md](PROJECT_DOCUMENTATION.md).
+Infrastructure: PostgreSQL + pgvector · Redis · Docker
+```
 
 ---
 
-## Quick Start
+## Agent Subsystems
 
-### Prerequisites
+### Scraper Agent (`src/agents/scraper_agent.py`)
+Fetches CVE metadata from:
+- **NVD** — CVSS scores, CWE, CPE, description
+- **GitHub Security Advisories** — patch commits, affected versions
+- **Reference URLs** — linked advisories, PoC repositories
+
+### Analyzer Agent (`src/agents/analyzer_agent.py`)
+Performs LLM-assisted vulnerability analysis:
+- Structured entity extraction (attack vector, root cause, impact)
+- **VFFinder integration** (ASE'24) — function-level vulnerability localization by matching CVE descriptions to source code symbols
+- **Taint analysis** (`specialized_exploits/taint_analyzer.py`) — AST-based source-to-sink flow tracking across the affected codebase
+- **Patch diff analysis** — extracts changed logic from fix commits to understand the vulnerability boundary
+
+### Environment Agent (`src/agents/environment/`)
+Provisions a Docker environment matching the CVE's target software (see [Environment Provisioning](#environment-provisioning)).
+
+### Generator Agent (`src/agents/generator_agent.py`)
+Coordinates exploit generation via the two-tier agentic loop (see [Exploit Generation](#exploit-generation)).
+
+### Validator Agent (`src/agents/validator_agent.py`)
+Executes exploits inside isolated containers and uses an LLM to assess results (see [Validation](#validation)).
+
+### Reporting Agent (`src/agents/reporting_agent.py`)
+Produces structured markdown and HTML reports with:
+- Exploit code and execution transcript
+- LLM-assigned confidence score and evidence
+- Failure root-cause analysis and suggested follow-up approaches
+
+---
+
+## Environment Provisioning
+
+The **EnvironmentProvisioner** (`src/agents/environment/provisioner.py`) is a closed-loop repair engine that mirrors the exploit feedback loop but for Docker environments. It selects and escalates through six strategies until a functional, vulnerable target is confirmed:
+
+| Priority | Strategy | Description |
+|----------|----------|-------------|
+| 1 | `vulhub` | Pull from the [Vulhub](https://github.com/vulhub/vulhub) repository |
+| 2 | `poc_import` | Adapt an existing public PoC environment |
+| 3 | `registry_image` | Pull a pinned vulnerable image from a container registry |
+| 4 | `source_build` | Checkout the exact vulnerable commit and build from source |
+| 5 | `llm_synth` | Generate a `docker-compose.yml` from scratch using an LLM |
+
+> A manual `override` strategy also exists for supplying a compose file directly, used mainly during development.
+
+**Intel gathering** (`environment/intel.py`) queries NVD and GitHub before strategy selection to determine version constraints and available compose files. A **ProbeRunner** (`environment/probe.py`) verifies the environment is genuinely vulnerable (not just running) before the exploit loop begins — rejecting environments that match only trivial version patterns. The **SetupFlowExecutor** (`environment/setup_flow/`) handles application-layer initialization (creating accounts, configuring state) via a wizard-style LLM loop with full HTTP request/response context.
+
+---
+
+## Exploit Generation
+
+### Two-Tier Architecture
+
+**Inner loop** — `AgenticExploitGenerator` (`specialized_exploits/agentic_generator.py`)
+
+A multi-turn LLM conversation with tool use that replicates how a human security researcher works: probing the target, running commands, testing draft scripts, and reasoning across steps. Each session produces an `AgenticSessionSummary` capturing reconnaissance findings, approaches tried, observations, best exploit code, and tool call history.
+
+**Outer loop** — `IterativeExploitGenerator` (`specialized_exploits/feedback_loop/iterative_generator.py`)
+
+Resets the inner loop conversation when it plateaus, carrying forward distilled learnings:
+
+- `FailureAnalyzer` — classifies why the attempt failed (network, auth, payload encoding, logic, etc.)
+- `TechniqueTracker` — records which approaches have been tried to avoid repeating them
+- `FeedbackPromptBuilder` — constructs the next session's system prompt from prior observations
+
+### Supported Exploit Types
+
+Each type has a **template-based** generator and an **LLM-powered** generator:
+
+| Type | LLM Generator |
+|------|--------------|
+| SQL Injection | `llm_sqli_agent.py` |
+| Cross-Site Scripting | `llm_xss_agent.py` |
+| Server-Side Request Forgery | `llm_ssrf_agent.py` |
+| Path Traversal | `llm_path_traversal_agent.py` |
+| Command Injection | `llm_cmdi_agent.py` |
+| Authentication Bypass | `llm_auth_bypass_agent.py` |
+| Deserialization | `llm_deserialization_agent.py` |
+
+An **ExploitKnowledgeBase** (`exploit_knowledge_base.py`) provides technique suggestions based on vulnerability class, and a **BudgetScaler** (`budget_scaler.py`) adjusts iteration limits based on remaining time.
+
+---
+
+## Validation
+
+The **LLMValidator** (`src/agents/llm_validator.py`) analyzes execution results — stdout, stderr, exit code, and container monitoring data — and returns:
+
+- **Success determination** with a confidence score (0–1)
+- **Evidence extraction** — exact output fragments supporting the conclusion
+- **Failure type classification** — why the exploit failed
+- **Improvement suggestions** — fed directly into the outer refinement loop
+
+Falls back to rule-based keyword matching if the LLM is unavailable.
+
+All exploits run inside isolated Docker containers with:
+- CPU and memory limits
+- No external network access
+- Automatic cleanup after execution
+
+---
+
+## Project Structure
+
+```
+AI-PoC-generator-Thesis/
+├── autonomous_pipeline.py          # Main CLI entry point
+├── src/
+│   ├── agents/
+│   │   ├── scraper_agent.py
+│   │   ├── analyzer_agent.py
+│   │   ├── generator_agent.py
+│   │   ├── validator_agent.py
+│   │   ├── reporting_agent.py
+│   │   ├── llm_validator.py        # LLM-driven validation engine
+│   │   ├── exploit_wrapper.py
+│   │   ├── environment/            # Environment provisioner + strategies
+│   │   │   ├── agent.py
+│   │   │   ├── provisioner.py      # Closed-loop repair engine
+│   │   │   ├── probe.py            # False-ready gate
+│   │   │   ├── intel.py            # NVD/GitHub intel gathering
+│   │   │   ├── diagnoser.py
+│   │   │   ├── strategies/         # 6 provisioning strategies
+│   │   │   └── setup_flow/         # Application-layer wizard
+│   │   └── specialized_exploits/
+│   │       ├── agentic_generator.py    # Inner agentic loop
+│   │       ├── feedback_loop/          # Outer refinement loop
+│   │       │   ├── iterative_generator.py
+│   │       │   ├── failure_analyzer.py
+│   │       │   ├── technique_tracker.py
+│   │       │   └── prompt_builder.py
+│   │       ├── generators/             # Per-type exploit generators (template + LLM)
+│   │       ├── taint_analyzer.py       # AST-based taint flow analysis
+│   │       ├── patch_diff_analyzer.py
+│   │       ├── source_code_fetcher.py
+│   │       └── exploit_knowledge_base.py
+│   ├── orchestration/
+│   │   ├── orchestrator.py
+│   │   └── workflow.py             # State machine
+│   ├── gui/
+│   │   ├── app.py                  # FastAPI web GUI (port 3000)
+│   │   ├── run_manager.py
+│   │   ├── websocket.py
+│   │   └── web/                    # Static assets (HTML/CSS/JS)
+│   ├── communication/
+│   │   ├── agent_registry.py
+│   │   ├── message_broker.py       # Redis Streams
+│   │   └── redis_client.py
+│   ├── data_ingestion/
+│   │   ├── scrapers/               # NVD, GitHub scrapers
+│   │   └── knowledge_module/       # PostgreSQL + pgvector store
+│   ├── learning/                   # Pattern library & feedback
+│   ├── reporting/                  # HTML/PDF generation
+│   ├── utils/
+│   │   └── pipeline_trace.py       # Per-run trace recorder
+│   └── config/settings.py          # Pydantic settings (loaded from .env)
+├── pipeline_traces/                # Markdown traces of completed runs
+├── generated_exploits/             # Saved exploit outputs
+├── vulhub/                         # Vulhub submodule
+├── VFFinder/                       # VFFinder integration
+├── docker-compose.yml
+├── pyproject.toml
+└── .env.example
+```
+
+---
+
+## Prerequisites
 
 - Python 3.11+
+- [Poetry](https://python-poetry.org/docs/#installation)
 - Docker & Docker Compose
-- Git
-- OpenAI API key (required) - [Get here](https://platform.openai.com/api-keys)
+- An **Anthropic** or **OpenAI** API key (Anthropic recommended; set as default in `.env`)
+- NVD API key — optional, increases scraping rate limits ([request here](https://nvd.nist.gov/developers/request-an-api-key))
+- GitHub personal access token — optional, required for GitHub Advisory scraping
 
-### Installation
+---
+
+## Installation
+
+**1. Clone the repository** (including the Vulhub submodule used for environment provisioning):
 
 ```bash
-# Clone repository
-git clone <repository-url>
-cd implementation
+git clone --recurse-submodules <repository-url>
+cd AI-PoC-generator-Thesis
+```
 
-# Install Poetry (if not installed)
+**2. Install Poetry** if not already installed:
+
+```bash
 curl -sSL https://install.python-poetry.org | python3 -
-
-# Install dependencies
-poetry install --extras api
-
-# Configure environment
-cp .env.example .env
-# Edit .env and add your API keys
-
-# Start infrastructure
-docker-compose up -d
-
-# Initialize database
-poetry run alembic upgrade head
-
-# Start API server
-python -m src.api.server
 ```
 
-### Setting Up Validation Targets
-
-For comprehensive exploit validation, deploy vulnerable target applications:
+**3. Install Python dependencies:**
 
 ```bash
-# Quick setup
-chmod +x scripts/setup_vulnerable_targets.sh
-./scripts/setup_vulnerable_targets.sh
-
-# Or manual setup - see docs/validation_targets.md
+poetry install
 ```
 
-This deploys:
-- **DVWA** (SQL injection, XSS, CSRF)
-- **Shellshock RCE** target
-- **WebGoat** (various vulnerabilities)
+**4. Configure environment variables:**
 
-All targets run in `poc-validation-network` for isolated testing.
+```bash
+cp .env.example .env
+# Edit .env — at minimum set one of:
+#   LLM_ANTHROPIC_API_KEY=sk-ant-...
+#   LLM_OPENAI_API_KEY=sk-...
+```
 
-See `docs/validation_targets.md` for detailed configuration.
+**5. Set up the database** (starts a PostgreSQL + pgvector Docker container and runs migrations):
 
-### Access the Platform
+```bash
+chmod +x scripts/setup_database.sh
+./scripts/setup_database.sh
+```
 
-- **API**: http://localhost:8000
-- **API Docs**: http://localhost:8000/docs
-- **Dashboard**: http://localhost:8000/dashboard
+**6. Start Redis** (required for agent message brokering):
+
+```bash
+docker-compose up -d redis
+```
+
+The pipeline is now ready to run.
+
+---
+
+## Configuration
+
+All settings are defined in `src/config/settings.py` as Pydantic models and loaded from `.env`. Key variables:
+
+```dotenv
+# LLM Provider (anthropic recommended)
+LLM_PRIMARY_PROVIDER=anthropic
+LLM_ANTHROPIC_API_KEY=sk-ant-...
+LLM_ANTHROPIC_MODEL=claude-sonnet-4-6
+
+# OpenAI (alternative provider)
+LLM_OPENAI_API_KEY=sk-...
+
+# Scraping (optional — increases rate limits)
+SCRAPER_NVD_API_KEY=...
+SCRAPER_GITHUB_TOKEN=ghp_...
+
+# PostgreSQL
+POSTGRES_USER=pocgen
+POSTGRES_PASSWORD=...
+POSTGRES_HOST=localhost
+
+# Redis
+REDIS_HOST=localhost
+REDIS_PORT=6379
+
+# Docker resource limits for validation containers
+DOCKER_CPU_LIMIT=1.0
+DOCKER_MEMORY_LIMIT=512m
+DOCKER_TIMEOUT=300
+```
 
 ---
 
@@ -179,227 +344,85 @@ See `docs/validation_targets.md` for detailed configuration.
 
 ### Web GUI
 
-Launch the interactive web dashboard for real-time exploit generation and validation:
+The GUI provides real-time CVE submission, live exploit generation logs, attack surface visualization, and run history.
 
 ```bash
-# Start the GUI on port 3000
 poetry run uvicorn src.gui.app:app --host 127.0.0.1 --port 3000
-
-# Access at http://localhost:3000
 ```
 
-**Features:**
-- Real-time CVE submission
-- Live exploit generation with detailed logs
-- Attack surface visualization
-- Validation results and reports
-- Run history and analytics
+Open `http://localhost:3000` in your browser. Enter an API key (Anthropic or OpenAI) on first launch — the GUI persists it to `.env`.
 
 ### Command Line
 
-Generate PoCs directly from the terminal:
+```bash
+# Run the full pipeline for a CVE
+poetry run python autonomous_pipeline.py CVE-2021-41773
+
+# Key options
+poetry run python autonomous_pipeline.py CVE-2021-41773 \
+  --target http://localhost:8080 \   # override default target URL
+  --timeout 900 \                    # pipeline timeout in seconds (default: 600)
+  --llm-provider anthropic \         # anthropic | openai
+  --no-feedback-loop \               # disable outer refinement loop
+  --skip-validation                  # skip Docker execution phase
+```
+
+### Running Multiple CVEs
 
 ```bash
-# Generate PoC for a CVE
-poetry run poc-gen CVE-2023-12345
-
-# With options
-poetry run poc-gen CVE-2023-12345 --output ./reports --priority high
+for cve in CVE-2021-41773 CVE-2019-9053 CVE-2017-5638; do
+  poetry run python autonomous_pipeline.py "$cve" --timeout 900
+done
 ```
 
 ### REST API
 
-```bash
-# Submit workflow
-curl -X POST http://localhost:8000/api/v1/workflows \
-  -H "X-API-Key: your-api-key" \
-  -H "Content-Type: application/json" \
-  -d '{"cve_id": "CVE-2023-12345", "priority": "high"}'
-
-# Check status
-curl http://localhost:8000/api/v1/workflows/{job_id} \
-  -H "X-API-Key: your-api-key"
-```
-
-### Python SDK
-
-```python
-from src.orchestration.orchestrator import Orchestrator
-
-orchestrator = Orchestrator()
-job_id = await orchestrator.submit_workflow("CVE-2023-12345")
-```
-
----
-
-## Deployment Options
-
-### Local Development
-```bash
-poetry install --extras api
-docker-compose up -d
-python -m src.api.server
-```
-
-### With Monitoring Stack
-```bash
-docker-compose --profile monitoring up -d
-# Prometheus: http://localhost:9090
-# Grafana: http://localhost:3000
-# Jaeger: http://localhost:16686
-```
-
-### Production (Docker)
-```bash
-docker build -t poc-generator -f docker/Dockerfile .
-docker-compose -f docker/docker-compose.prod.yml up -d
-```
-
-### Kubernetes
-```bash
-kubectl apply -f k8s/
-kubectl get svc poc-generator-service
-```
-
----
-
-## Testing
+A FastAPI server is also available for programmatic access:
 
 ```bash
-# Run all tests
-poetry run pytest
-
-# With coverage
-poetry run pytest --cov=src --cov-report=html
-
-# Unit tests only
-poetry run pytest tests/unit -v
-
-# Integration tests
-poetry run pytest tests/integration -v
-```
-
-> **Note:** ~70% of features can be tested without API keys. See [PROJECT_DOCUMENTATION.md](PROJECT_DOCUMENTATION.md#testing-guide) for details.
-
----
-
-## Monitoring
-
-### Prometheus Metrics
-Access at `http://localhost:8000/metrics`
-
-Key metrics:
-- `poc_generator_requests_total` - Total HTTP requests
-- `poc_generator_workflows_active` - Active workflows
-- `poc_generator_cache_hits_total` - Cache performance
-- `poc_generator_llm_cost_dollars` - LLM costs
-
-### Grafana Dashboards
-Pre-configured dashboards at `http://localhost:3000` for system overview, agent performance, and API metrics.
-
-### Distributed Tracing
-View traces in Jaeger at `http://localhost:16686`
-
----
-
-## Implementation Status
-
-### Fully Implemented (100%)
-- All 5 specialized agents (Scraper, Analyzer, Generator, Validator, Reporting)
-- 11 exploit types (7 with LLM enhancement)
-- 5 environment templates
-- Environment caching (50-100x speedup)
-- Parallel execution (5 concurrent workflows)
-- REST API with 50+ endpoints
-- Web dashboard
-- Prometheus metrics (40+)
-- OpenTelemetry tracing
-- Multi-channel notifications
-- PDF/HTML report generation
-- CI/CD pipeline
-- Docker/Kubernetes deployment
-
-### Blueprint Ready (Future)
-- **Phase 9**: Multi-user platform (JWT auth, RBAC, admin dashboard)
-- **Phase 10**: Intelligence platform (MITRE ATT&CK, SIEM integration, advanced ML)
-
----
-
-## Project Structure
-
-```
-poc-generator/
-├── src/
-│   ├── agents/                 # 5 specialized agents + 11 exploit generators
-│   ├── api/                    # REST API (FastAPI)
-│   ├── communication/          # Message broker (Redis Streams)
-│   ├── data_ingestion/         # Scrapers & storage
-│   ├── learning/               # Pattern library & feedback loop
-│   ├── monitoring/             # Prometheus & tracing
-│   ├── notifications/          # Multi-channel alerts
-│   ├── orchestration/          # Workflow management
-│   ├── reporting/              # PDF & HTML generation
-│   └── config/                 # Configuration
-├── tests/                      # Test suite (245+ tests)
-├── docker/                     # Docker configs
-├── k8s/                        # Kubernetes configs
-├── monitoring/                 # Prometheus/Grafana configs
-└── PROJECT_DOCUMENTATION.md    # Complete documentation
+poetry run python -m src.api.server
+# API docs: http://localhost:8000/docs
 ```
 
 ---
 
-## Documentation
+## Pipeline Traces
 
-- **[PROJECT_DOCUMENTATION.md](PROJECT_DOCUMENTATION.md)** - Complete technical documentation
-- **[VFFinder Integration](docs/VFFINDER_INTEGRATION.md)** - Advanced LLM-powered vulnerability analysis (ASE'24)
-- **[VFFinder Summary](VFFINDER_SUMMARY.md)** - Quick overview of VFFinder integration
-- **API Docs** - http://localhost:8000/docs (when running)
+Every run writes a structured markdown trace to `pipeline_traces/<CVE>_<timestamp>_<run_id>.md`. Traces capture:
 
----
+- Environment provisioning decisions and probe results
+- Each agentic session: tool calls, server responses, observations
+- LLM validation reasoning and confidence score
+- Failure classification and next-session suggestions
 
-## Security
-
-### Container Isolation
-- All exploits run in isolated Docker containers
-- Strict resource limits (CPU, memory, disk)
-- Network isolation prevents external communication
-- Automatic cleanup after execution
-
-### Responsible Use
-- **Authorized for**: Penetration testing with permission, security research, education
-- **NOT authorized for**: Attacking systems without permission, malicious exploitation
-
----
-
-## Contributing
-
-1. Fork the repository
-2. Create a feature branch: `git checkout -b feature/amazing-feature`
-3. Make changes and run tests: `poetry run pytest`
-4. Run quality checks: `poetry run ruff check . && poetry run mypy src/`
-5. Commit: `git commit -m 'Add amazing feature'`
-6. Push: `git push origin feature/amazing-feature`
-7. Open a Pull Request
+These traces are the primary artifact for understanding why an exploit succeeded or failed and what the next iteration should try differently.
 
 ---
 
 ## Technologies
 
-**Backend**: Python 3.11+, FastAPI, SQLAlchemy, Pydantic
-**AI/ML**: LangChain, LangGraph, OpenAI GPT-4, Anthropic Claude-3
-**Data**: PostgreSQL + pgvector, Redis
-**Infrastructure**: Docker, Kubernetes
-**Monitoring**: Prometheus, Grafana, Jaeger, OpenTelemetry
-**Testing**: pytest, mypy, Ruff, Bandit
+| Layer | Stack |
+|-------|-------|
+| Language | Python 3.11+ |
+| Dependency management | Poetry |
+| Web framework | FastAPI + Alpine.js |
+| LLM providers | Anthropic Claude, OpenAI GPT-4 |
+| Agent framework | LangChain / LangGraph |
+| Data store | PostgreSQL + pgvector |
+| Message broker | Redis Streams |
+| Container runtime | Docker / Docker Compose |
+| Logging | structlog |
+| Settings | Pydantic v2 |
+| Testing | pytest, pytest-asyncio |
 
 ---
 
-## Support
+## Security & Responsible Use
 
-- **Documentation**: [PROJECT_DOCUMENTATION.md](PROJECT_DOCUMENTATION.md)
-- **Issues**: [GitHub Issues](../../issues)
-- **Email**: kirollos21@aucegypt.edu
+- All exploit code runs inside **isolated Docker containers** with strict CPU, memory, and disk limits, and no external network access.
+- The system is authorized **only** for: penetration testing with written permission, academic security research, and CTF challenges.
+- **Never** use this tool against systems you do not own or have explicit permission to test. Unauthorized use is illegal under the Computer Fraud and Abuse Act (CFAA) and equivalent laws worldwide.
+- Do not commit API keys to version control. Use `.env` (gitignored) and `.env.example` for configuration templates.
 
 ---
 
@@ -409,10 +432,4 @@ poc-generator/
 
 ---
 
-## Disclaimer
-
-This tool is provided for **educational and authorized security testing purposes only**. The developers are not responsible for any misuse or damage caused by this tool. Always ensure you have explicit permission before testing systems you do not own.
-
----
-
-**Version**: 1.0.0 | **Status**: Production Ready | **Last Updated**: December 8, 2025
+**Last Updated:** May 2026
