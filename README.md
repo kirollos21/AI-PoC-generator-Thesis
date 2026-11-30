@@ -422,7 +422,7 @@ These traces are the primary artifact for understanding why an exploit succeeded
 - All exploit code runs inside **isolated Docker containers** with strict CPU, memory, and disk limits, and no external network access.
 - The system is authorized **only** for: penetration testing with written permission, academic security research, and CTF challenges.
 - **Never** use this tool against systems you do not own or have explicit permission to test. Unauthorized use is illegal under the Computer Fraud and Abuse Act (CFAA) and equivalent laws worldwide.
-- Do not commit API keys to version control. Use `.env` (gitignored) and `.env.example` for configuration templates..
+- Do not commit API keys to version control. Use `.env` (gitignored) and `.env.example` for configuration templates.
 
 ---
 
